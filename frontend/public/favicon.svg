@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="OfficeHub">
+  <rect width="512" height="512" rx="112" fill="#09090b" />
+  <g transform="translate(78 161)">
+    <defs>
+      <mask id="oh-o-mask">
+        <rect x="0" y="0" width="356" height="190" fill="white" />
+        <rect x="73" y="12" width="46" height="166" rx="23" fill="black" transform="rotate(-22 96 95)" />
+      </mask>
+      <mask id="oh-h-mask">
+        <rect x="0" y="0" width="356" height="190" fill="white" />
+        <circle cx="96" cy="95" r="102" fill="black" />
+      </mask>
+    </defs>
+    <ellipse cx="96" cy="95" rx="88" ry="88" fill="#ffffff" mask="url(#oh-o-mask)" />
+    <rect x="138" y="7" width="90" height="176" fill="#ffffff" mask="url(#oh-h-mask)" />
+    <rect x="224" y="91" width="72" height="9" fill="#ffffff" />
+    <rect x="292" y="7" width="55" height="176" fill="#ffffff" />
+  </g>
+</svg>
