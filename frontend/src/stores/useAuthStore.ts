@@ -3,6 +3,13 @@ import { api, extractApiError, setAccessToken } from '@/services/api';
 import { signInWithFirebaseGoogle, signOutFirebaseIfInitialized } from '@/services/firebase';
 import type { FirebaseWebConfig, User } from '@/types';
 
+let authGeneration = 0;
+let logoutListener: (() => void) | null = null;
+
+export function setOnLogout(listener: (() => void) | null): void {
+  logoutListener = listener;
+}
+
 interface AuthState {
   user: User | null;
   authenticated: boolean;
@@ -17,6 +24,7 @@ interface AuthState {
     serverConfig?: FirebaseWebConfig | null,
   ) => Promise<{ isNewUser: boolean }>;
   logout: () => Promise<void>;
+  clearAuthState: () => void;
   setUser: (user: User | null) => void;
 }
 
@@ -28,9 +36,14 @@ export const useAuthStore = create<AuthState>((set) => ({
   initialized: false,
 
   initialize: async () => {
+    const myGen = authGeneration;
     set({ loading: true });
     try {
       const res = await api.get('/auth/me');
+      if (authGeneration !== myGen) {
+        set({ initialized: true, loading: false });
+        return;
+      }
       if (res.data.authenticated && res.data.user) {
         set({
           user: res.data.user,
@@ -45,6 +58,10 @@ export const useAuthStore = create<AuthState>((set) => ({
           const g = await api.post('/auth/guest');
           guestId = g.data.guest_session_id;
         }
+        if (authGeneration !== myGen) {
+          set({ initialized: true, loading: false });
+          return;
+        }
         set({
           user: null,
           authenticated: false,
@@ -54,16 +71,19 @@ export const useAuthStore = create<AuthState>((set) => ({
         });
       }
     } catch {
-      set({ initialized: true, loading: false });
+      if (authGeneration === myGen) {
+        set({ initialized: true, loading: false });
+      }
     }
   },
 
   login: async (email, password) => {
+    authGeneration += 1;
     set({ loading: true });
     try {
       const res = await api.post('/auth/login', { email, password });
       setAccessToken(res.data.access_token);
-      set({ user: res.data.user, authenticated: true, loading: false });
+      set({ user: res.data.user, authenticated: true, guestSessionId: null, loading: false });
     } catch (err) {
       set({ loading: false });
       throw new Error(extractApiError(err));
@@ -71,11 +91,12 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   register: async (email, password, fullName) => {
+    authGeneration += 1;
     set({ loading: true });
     try {
       const res = await api.post('/auth/register', { email, password, full_name: fullName });
       setAccessToken(res.data.access_token);
-      set({ user: res.data.user, authenticated: true, loading: false });
+      set({ user: res.data.user, authenticated: true, guestSessionId: null, loading: false });
       return (res.data.verification_token_preview as string | null) ?? null;
     } catch (err) {
       set({ loading: false });
@@ -84,12 +105,13 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   loginWithFirebaseGoogle: async (mode, serverConfig) => {
+    authGeneration += 1;
     set({ loading: true });
     try {
       const idToken = await signInWithFirebaseGoogle(serverConfig);
       const res = await api.post('/auth/firebase/google', { id_token: idToken, mode });
       setAccessToken(res.data.access_token);
-      set({ user: res.data.user, authenticated: true, loading: false });
+      set({ user: res.data.user, authenticated: true, guestSessionId: null, loading: false });
       return { isNewUser: Boolean(res.data.is_new_user) };
     } catch (err) {
       set({ loading: false });
@@ -98,13 +120,21 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   logout: async () => {
+    authGeneration += 1;
     try {
       await api.post('/auth/logout');
       await signOutFirebaseIfInitialized();
     } finally {
       setAccessToken(null);
       set({ user: null, authenticated: false });
+      logoutListener?.();
     }
+  },
+
+  clearAuthState: () => {
+    authGeneration += 1;
+    setAccessToken(null);
+    set({ user: null, authenticated: false });
   },
 
   setUser: (user) => set({ user, authenticated: Boolean(user) }),

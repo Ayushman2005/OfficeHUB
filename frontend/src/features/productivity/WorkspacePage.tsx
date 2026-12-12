@@ -1,11 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { CalendarDays, CheckCircle2, Circle, Download, Play, Plus, StickyNote, Trash2, Wallet, Workflow } from 'lucide-react';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { useDropzone } from 'react-dropzone';
-import { api, API_BASE_URL, extractApiError } from '@/services/api';
+import { api, extractApiError } from '@/services/api';
+import { downloadProtectedFile } from '@/utils/download';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { useThemeStore } from '@/stores/useThemeStore';
 import { Button } from '@/components/ui/Button';
@@ -52,12 +53,29 @@ const STICKY_COLORS: Record<string, string> = {
   default: 'bg-[var(--bg-surface)] border-[var(--border-subtle)]',
 };
 
+interface WorkflowStepState {
+  tool_slug: string;
+  parameters: Record<string, unknown>;
+  paramText: string;
+  jsonError: boolean;
+}
+
+const DEFAULT_WORKFLOW_STEPS: WorkflowStepState[] = [
+  { tool_slug: 'pdf-compress', parameters: { level: 'medium' }, paramText: '{"level":"medium"}', jsonError: false },
+  { tool_slug: 'pdf-watermark', parameters: { text: 'CONFIDENTIAL', opacity: 0.25 }, paramText: '{"text":"CONFIDENTIAL","opacity":0.25}', jsonError: false },
+  { tool_slug: 'pdf-protect', parameters: { password: 'officehub123' }, paramText: '{"password":"officehub123"}', jsonError: false },
+];
+
 export function WorkspacePage({ initialTab = 'tasks' }: { initialTab?: 'tasks' | 'notes' | 'expenses' | 'workflows' }) {
   const authenticated = useAuthStore((s) => s.authenticated);
   const resolvedTheme = useThemeStore((s) => s.resolved);
   const monochromeInk = resolvedTheme === 'dark' ? '#fafafa' : '#09090b';
   const qc = useQueryClient();
   const [tab, setTab] = useState<'tasks' | 'notes' | 'expenses' | 'workflows'>(initialTab);
+
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
 
   // Tasks state
   const [taskTitle, setTaskTitle] = useState('');
@@ -79,11 +97,7 @@ export function WorkspacePage({ initialTab = 'tasks' }: { initialTab?: 'tasks' |
 
   // Workflows state
   const [wfName, setWfName] = useState('Secure PDF Pipeline');
-  const [wfSteps, setWfSteps] = useState<Array<{ tool_slug: string; parameters: Record<string, unknown> }>>([
-    { tool_slug: 'pdf-compress', parameters: { level: 'medium' } },
-    { tool_slug: 'pdf-watermark', parameters: { text: 'CONFIDENTIAL', opacity: 0.25 } },
-    { tool_slug: 'pdf-protect', parameters: { password: 'officehub123' } },
-  ]);
+  const [wfSteps, setWfSteps] = useState<WorkflowStepState[]>(DEFAULT_WORKFLOW_STEPS);
   const [wfFile, setWfFile] = useState<File | null>(null);
   const [wfJob, setWfJob] = useState<ProcessingJob | null>(null);
 
@@ -138,52 +152,81 @@ export function WorkspacePage({ initialTab = 'tasks' }: { initialTab?: 'tasks' |
   const addTask = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!taskTitle.trim()) return;
-    await api.post('/productivity/tasks', {
-      title: taskTitle,
-      priority: taskPriority,
-      planner_date: plannerDate,
-      planner_slot: plannerSlot,
-    });
-    setTaskTitle('');
-    qc.invalidateQueries({ queryKey: ['productivity', 'tasks'] });
+    try {
+      await api.post('/productivity/tasks', {
+        title: taskTitle,
+        priority: taskPriority,
+        planner_date: plannerDate,
+        planner_slot: plannerSlot,
+      });
+      setTaskTitle('');
+      qc.invalidateQueries({ queryKey: ['productivity', 'tasks'] });
+    } catch (err) {
+      toast.error(extractApiError(err));
+    }
   };
 
   const toggleTask = async (t: TaskRow) => {
-    await api.patch(`/productivity/tasks/${t.id}`, { status: t.status === 'done' ? 'todo' : 'done' });
-    qc.invalidateQueries({ queryKey: ['productivity', 'tasks'] });
+    try {
+      await api.patch(`/productivity/tasks/${t.id}`, { status: t.status === 'done' ? 'todo' : 'done' });
+      qc.invalidateQueries({ queryKey: ['productivity', 'tasks'] });
+    } catch (err) {
+      toast.error(extractApiError(err));
+    }
   };
 
   const addNote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!noteContent.trim() && !noteTitle.trim()) return;
-    await api.post('/productivity/notes', {
-      title: noteTitle || 'Note',
-      content: noteContent,
-      kind: noteKind,
-      color: noteKind === 'sticky' ? noteColor : 'default',
-    });
-    setNoteTitle('');
-    setNoteContent('');
-    qc.invalidateQueries({ queryKey: ['productivity', 'notes'] });
+    try {
+      await api.post('/productivity/notes', {
+        title: noteTitle || 'Note',
+        content: noteContent,
+        kind: noteKind,
+        color: noteKind === 'sticky' ? noteColor : 'default',
+      });
+      setNoteTitle('');
+      setNoteContent('');
+      qc.invalidateQueries({ queryKey: ['productivity', 'notes'] });
+    } catch (err) {
+      toast.error(extractApiError(err));
+    }
   };
 
   const addExpense = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!expTitle.trim() || !expAmount) return;
-    await api.post('/productivity/expenses', {
-      title: expTitle,
-      category: expCategory,
-      amount: Number(expAmount),
-      expense_date: expDate,
-    });
-    setExpTitle('');
-    setExpAmount('');
-    qc.invalidateQueries({ queryKey: ['productivity', 'expenses'] });
+    const amt = Number(expAmount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      toast.error('Enter a valid positive expense amount.');
+      return;
+    }
+    try {
+      await api.post('/productivity/expenses', {
+        title: expTitle,
+        category: expCategory,
+        amount: amt,
+        expense_date: expDate,
+      });
+      setExpTitle('');
+      setExpAmount('');
+      qc.invalidateQueries({ queryKey: ['productivity', 'expenses'] });
+    } catch (err) {
+      toast.error(extractApiError(err));
+    }
+  };
+
+  const serializeSteps = (steps: Array<{ tool_slug: string; parameters: Record<string, unknown>; jsonError?: boolean }>) => {
+    const bad = steps.findIndex((s) => s.jsonError);
+    if (bad !== -1) {
+      throw new Error(`Workflow step ${bad + 1} has invalid JSON parameters.`);
+    }
+    return steps.map((s) => ({ tool_slug: s.tool_slug, parameters: s.parameters }));
   };
 
   const saveWorkflow = async () => {
     try {
-      await api.post('/workflows/', { name: wfName, steps: wfSteps });
+      await api.post('/workflows/', { name: wfName, steps: serializeSteps(wfSteps) });
       qc.invalidateQueries({ queryKey: ['workflows', 'list'] });
       toast.success('Workflow saved');
     } catch (err) {
@@ -191,12 +234,13 @@ export function WorkspacePage({ initialTab = 'tasks' }: { initialTab?: 'tasks' |
     }
   };
 
-  const runWorkflow = async (stepsToRun = wfSteps, savedId?: string) => {
+  const runWorkflow = async (stepsToRun?: Array<{ tool_slug: string; parameters: Record<string, unknown> }>, savedId?: string) => {
     if (!wfFile) {
       toast.error('Drop a file above first to run the workflow.');
       return;
     }
     try {
+      const cleanSteps = stepsToRun ?? serializeSteps(wfSteps);
       const form = new FormData();
       form.append('files', wfFile);
       const up = await api.post<UploadedFileItem[]>('/jobs/upload', form, {
@@ -204,7 +248,7 @@ export function WorkspacePage({ initialTab = 'tasks' }: { initialTab?: 'tasks' |
       });
       const res = savedId
         ? await api.post<ProcessingJob>(`/workflows/${savedId}/run`, { file_ids: [up.data[0].id] })
-        : await api.post<ProcessingJob>('/workflows/execute', { file_ids: [up.data[0].id], steps: stepsToRun });
+        : await api.post<ProcessingJob>('/workflows/execute', { file_ids: [up.data[0].id], steps: cleanSteps });
       setWfJob(res.data);
       qc.invalidateQueries({ queryKey: ['workflows', 'list'] });
       toast.success('Workflow completed');
@@ -290,8 +334,12 @@ export function WorkspacePage({ initialTab = 'tasks' }: { initialTab?: 'tasks' |
                     <button
                       type="button"
                       onClick={async () => {
-                        await api.delete(`/productivity/tasks/${t.id}`);
-                        qc.invalidateQueries({ queryKey: ['productivity', 'tasks'] });
+                        try {
+                          await api.delete(`/productivity/tasks/${t.id}`);
+                          qc.invalidateQueries({ queryKey: ['productivity', 'tasks'] });
+                        } catch (err) {
+                          toast.error(extractApiError(err));
+                        }
                       }}
                       className="flex min-h-[36px] min-w-[36px] items-center justify-center text-zinc-400 hover:text-zinc-950 dark:hover:text-white"
                       aria-label="Delete task"
@@ -371,8 +419,12 @@ export function WorkspacePage({ initialTab = 'tasks' }: { initialTab?: 'tasks' |
                   <button
                     type="button"
                     onClick={async () => {
-                      await api.delete(`/productivity/notes/${n.id}`);
-                      qc.invalidateQueries({ queryKey: ['productivity', 'notes'] });
+                      try {
+                        await api.delete(`/productivity/notes/${n.id}`);
+                        qc.invalidateQueries({ queryKey: ['productivity', 'notes'] });
+                      } catch (err) {
+                        toast.error(extractApiError(err));
+                      }
                     }}
                     className="text-zinc-400 hover:text-zinc-950 dark:hover:text-white"
                   >
@@ -487,17 +539,27 @@ export function WorkspacePage({ initialTab = 'tasks' }: { initialTab?: 'tasks' |
                     <option value="image-watermark">Watermark Image</option>
                   </select>
                   <input
-                    value={JSON.stringify(st.parameters)}
+                    value={st.paramText}
                     onChange={(e) => {
-                      try {
-                        const next = [...wfSteps];
-                        next[idx].parameters = JSON.parse(e.target.value);
-                        setWfSteps(next);
-                      } catch {
-                        // wait for valid json
-                      }
+                      const val = e.target.value;
+                      setWfSteps((prev) =>
+                        prev.map((step, i) => {
+                          if (i !== idx) return step;
+                          try {
+                            const parsed = JSON.parse(val);
+                            if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+                              return { ...step, paramText: val, jsonError: true };
+                            }
+                            return { ...step, paramText: val, parameters: parsed as Record<string, unknown>, jsonError: false };
+                          } catch {
+                            return { ...step, paramText: val, jsonError: true };
+                          }
+                        }),
+                      );
                     }}
-                    className="h-9 min-w-[140px] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 font-mono"
+                    className={`h-9 min-w-[140px] flex-1 rounded-lg border bg-[var(--bg-surface)] px-2 font-mono ${
+                      st.jsonError ? 'border-red-500' : 'border-[var(--border-subtle)]'
+                    }`}
                   />
                   <button
                     type="button"
@@ -512,19 +574,30 @@ export function WorkspacePage({ initialTab = 'tasks' }: { initialTab?: 'tasks' |
               <Button
                 size="sm"
                 variant="ghost"
-                onClick={() => setWfSteps([...wfSteps, { tool_slug: 'pdf-watermark', parameters: { text: 'COPY' } }])}
+                onClick={() =>
+                  setWfSteps([
+                    ...wfSteps,
+                    { tool_slug: 'pdf-watermark', parameters: { text: 'COPY' }, paramText: '{"text":"COPY"}', jsonError: false },
+                  ])
+                }
               >
                 <Plus className="h-3.5 w-3.5" /> Add Step
               </Button>
             </div>
 
             {wfJob?.output_files?.[0] && (
-              <a
-                href={`${API_BASE_URL}/jobs/files/${wfJob.output_files[0].id}/download`}
+              <button
+                type="button"
+                onClick={() =>
+                  downloadProtectedFile(
+                    `/jobs/files/${wfJob.output_files[0].id}/download`,
+                    wfJob.output_files[0].original_filename,
+                  ).catch((err) => toast.error(extractApiError(err)))
+                }
                 className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-zinc-950 px-4 py-2 text-xs font-semibold text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
               >
                 <Download className="h-4 w-4" /> Download Workflow Result ({wfJob.output_files[0].original_filename})
-              </a>
+              </button>
             )}
           </Card>
 
@@ -544,8 +617,12 @@ export function WorkspacePage({ initialTab = 'tasks' }: { initialTab?: 'tasks' |
                     size="sm"
                     variant="ghost"
                     onClick={async () => {
-                      await api.delete(`/workflows/${w.id}`);
-                      qc.invalidateQueries({ queryKey: ['workflows', 'list'] });
+                      try {
+                        await api.delete(`/workflows/${w.id}`);
+                        qc.invalidateQueries({ queryKey: ['workflows', 'list'] });
+                      } catch (err) {
+                        toast.error(extractApiError(err));
+                      }
                     }}
                   >
                     Delete

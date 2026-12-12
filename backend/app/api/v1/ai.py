@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from typing import Any
 
@@ -13,7 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import require_user
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
-from app.core.exceptions import ExternalProviderConsentError, NotFoundError, ValidationError
+from app.core.exceptions import ExternalProviderConsentError, NotFoundError, OfficeHubError, ValidationError
+from app.core.logging import get_logger
 from app.core.rate_limit import limiter
 from app.engines.ai_engine import (
     TASK_SYSTEM_PROMPTS,
@@ -25,7 +27,10 @@ from app.engines.ai_engine import (
 )
 from app.models.ai import AIConversation, AIMessage, DocumentChunk
 from app.models.user import User, UserPreferences
+from app.services.job_service import JobCoordinator
 from app.services.storage_service import StorageService
+
+logger = get_logger("officehub.ai")
 
 router = APIRouter(prefix="/ai", tags=["AI Office Assistant"])
 
@@ -106,24 +111,30 @@ async def index_document_for_rag(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
     """Chunk an uploaded document into semantic page-indexed vectors locally."""
+    await JobCoordinator().ensure_tool_allowed(db, "ai-assistant", is_guest=False)
     storage = StorageService(settings)
     rec = await storage.get_owned_file(db, payload.file_id, user_id=user.id)
     path = storage.resolve_path(rec.stored_path)
 
-    pages = extract_document_pages(path)
-    chunks = semantic_chunk_pages(pages)
+    def _prepare_chunks():
+        pages = extract_document_pages(path)
+        chunks = semantic_chunk_pages(pages)
+        vectors = [local_hash_embedding(ch["content"]) for ch in chunks]
+        return pages, chunks, vectors
+
+    pages, chunks, vectors = await asyncio.to_thread(_prepare_chunks)
     if not chunks:
         raise ValidationError("No extractable text found in document for indexing.")
 
     await db.execute(delete(DocumentChunk).where(DocumentChunk.file_id == rec.id))
-    for ch in chunks:
+    for ch, vec in zip(chunks, vectors, strict=True):
         db.add(
             DocumentChunk(
                 file_id=rec.id,
                 page_number=ch["page_number"],
                 chunk_index=ch["chunk_index"],
                 content=ch["content"],
-                embedding_vector=local_hash_embedding(ch["content"]),
+                embedding_vector=vec,
             )
         )
     await db.commit()
@@ -139,6 +150,7 @@ async def rag_document_chat(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
+    await JobCoordinator().ensure_tool_allowed(db, "ai-assistant", is_guest=False)
     await _ensure_consent(db, user, payload.consent_confirmed)
     provider = resolve_ai_provider(payload.provider, settings)
 
@@ -188,25 +200,40 @@ async def rag_document_chat(
                 )
             context_block = "\n\n---\n\n".join(excerpts)
 
-    history = (
-        await db.execute(
-            select(AIMessage).where(AIMessage.conversation_id == conv.id).order_by(AIMessage.created_at.asc()).limit(10)
+    recent_history = list(
+        (
+            await db.execute(
+                select(AIMessage)
+                .where(AIMessage.conversation_id == conv.id)
+                .order_by(AIMessage.created_at.desc())
+                .limit(10)
+            )
         )
-    ).scalars().all()
-    llm_messages = [{"role": m.role, "content": m.content} for m in history]
+        .scalars()
+        .all()
+    )
+    recent_history.reverse()
+    llm_messages = [{"role": m.role, "content": m.content} for m in recent_history]
 
+    truncated_context = context_block[:18000]
     user_prompt = (
-        f"Context Excerpts:\n{context_block}\n\nQuestion: {payload.question}\n\n"
+        f"Context Excerpts:\n{truncated_context}\n\nQuestion: {payload.question}\n\n"
         "Answer accurately using the provided excerpts and cite sources inline as [Page X]."
-        if context_block
+        if truncated_context
         else payload.question
     )
     llm_messages.append({"role": "user", "content": user_prompt})
 
-    result = await provider.generate(
-        system_prompt="You are OfficeHub AI Assistant. Cite exact source pages like [Page 2] whenever answering from document context.",
-        messages=llm_messages,
-    )
+    try:
+        result = await provider.generate(
+            system_prompt="You are OfficeHub AI Assistant. Cite exact source pages like [Page 2] whenever answering from document context.",
+            messages=llm_messages,
+        )
+    except OfficeHubError:
+        raise
+    except Exception as exc:
+        logger.warning("AI provider RAG generation failed", extra={"extra_data": {"provider": provider.name, "error": str(exc)[:200]}})
+        raise OfficeHubError("External AI provider request failed or timed out.", code="AI_PROVIDER_ERROR", status_code=502) from exc
 
     db.add(AIMessage(conversation_id=conv.id, role="user", content=payload.question))
     db.add(
@@ -219,6 +246,9 @@ async def rag_document_chat(
             completion_tokens=result.completion_tokens,
         )
     )
+    from app.core.database import utcnow
+
+    conv.updated_at = utcnow()
     await db.commit()
 
     return {
@@ -239,6 +269,7 @@ async def ai_writing_and_analysis(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
+    await JobCoordinator().ensure_tool_allowed(db, "ai-assistant", is_guest=False)
     if payload.task not in TASK_SYSTEM_PROMPTS:
         raise ValidationError(f"Unsupported AI task '{payload.task}'.")
     await _ensure_consent(db, user, payload.consent_confirmed)
@@ -248,7 +279,7 @@ async def ai_writing_and_analysis(
     if payload.file_id:
         storage = StorageService(settings)
         rec = await storage.get_owned_file(db, payload.file_id, user_id=user.id)
-        pages = extract_document_pages(storage.resolve_path(rec.stored_path))
+        pages = await asyncio.to_thread(extract_document_pages, storage.resolve_path(rec.stored_path))
         doc_text = "\n\n".join(f"[Page {p}]\n{txt}" for p, txt in pages if txt)
         source_text = f"{source_text}\n\n{doc_text}".strip() if source_text else doc_text
 
@@ -257,10 +288,16 @@ async def ai_writing_and_analysis(
 
     opts_str = ", ".join(f"{k}: {v}" for k, v in payload.options.items() if v)
     prompt = f"Options: {opts_str}\n\nInput:\n{source_text[:24000]}" if opts_str else source_text[:24000]
-    res = await provider.generate(
-        system_prompt=TASK_SYSTEM_PROMPTS[payload.task],
-        messages=[{"role": "user", "content": prompt}],
-    )
+    try:
+        res = await provider.generate(
+            system_prompt=TASK_SYSTEM_PROMPTS[payload.task],
+            messages=[{"role": "user", "content": prompt}],
+        )
+    except OfficeHubError:
+        raise
+    except Exception as exc:
+        logger.warning("AI provider writing task failed", extra={"extra_data": {"provider": provider.name, "error": str(exc)[:200]}})
+        raise OfficeHubError("External AI provider request failed or timed out.", code="AI_PROVIDER_ERROR", status_code=502) from exc
     return {"task": payload.task, "output": res.text, "provider": provider.name, "model": res.model}
 
 

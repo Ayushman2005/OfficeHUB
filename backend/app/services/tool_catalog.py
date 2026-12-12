@@ -43,14 +43,14 @@ TOOL_CATALOG: tuple[ToolDefinition, ...] = (
     ToolDefinition("word-to-pdf", "pdf", "Word to PDF", "Convert DOCX documents into formatted PDF files.", (".docx",), False, False, True, False, "Uses LibreOffice Headless when installed; otherwise uses built-in Python DOCX-to-ReportLab renderer.", ("pdf-to-word", "pdf-compress")),
     ToolDefinition("pdf-to-ppt", "pdf", "PDF to PowerPoint", "Convert PDF pages into editable PPTX slides.", (".pdf",), False, False, True, True, "Experimental: reconstructs text blocks and page visuals onto PPTX slides.", ("ppt-to-pdf", "pdf-to-jpg")),
     ToolDefinition("ppt-to-pdf", "pdf", "PowerPoint to PDF", "Convert PPTX slide decks to PDF.", (".pptx",), False, False, True, False, "Uses LibreOffice Headless when installed; otherwise renders shapes and slide text via ReportLab.", ("pdf-to-ppt", "pdf-compress")),
-    ToolDefinition("excel-to-pdf", "pdf", "Excel to PDF", "Export XLSX/CSV spreadsheets into printable multi-page PDF tables.", (".xlsx", ".xls", ".csv"), False, False, True, False, "Uses LibreOffice Headless when installed; otherwise renders tabular sheets via ReportLab.", ("pdf-tables-to-excel", "excel-viewer")),
+    ToolDefinition("excel-to-pdf", "pdf", "Excel to PDF", "Export XLSX/CSV spreadsheets into printable multi-page PDF tables.", (".xlsx", ".xls", ".csv"), False, False, True, False, "Uses LibreOffice Headless when installed; otherwise renders tabular sheets via ReportLab.", ("pdf-tables-to-excel", "spreadsheet-studio")),
     ToolDefinition("pdf-tables-to-excel", "pdf", "PDF Tables to Excel", "Detect structured tables inside PDFs and export to XLSX.", (".pdf",), False, False, True, False, "Works best on digital text-based PDFs with clear grid or column alignment.", ("excel-to-pdf", "pdf-ocr")),
     ToolDefinition("jpg-to-pdf", "pdf", "JPG to PDF", "Convert one or more JPG images into a multi-page PDF.", (".jpg", ".jpeg"), True, False, True, False, None, ("png-to-pdf", "pdf-to-jpg")),
     ToolDefinition("png-to-pdf", "pdf", "PNG to PDF", "Convert one or more PNG images into a multi-page PDF.", (".png",), True, False, True, False, None, ("jpg-to-pdf", "pdf-to-png")),
     ToolDefinition("pdf-to-jpg", "pdf", "PDF to JPG", "Render each PDF page as a high-resolution JPG image.", (".pdf",), False, False, True, False, None, ("pdf-to-png", "jpg-to-pdf")),
     ToolDefinition("pdf-to-png", "pdf", "PDF to PNG", "Render each PDF page as a lossless PNG image.", (".pdf",), False, False, True, False, None, ("pdf-to-jpg", "png-to-pdf")),
-    ToolDefinition("html-to-pdf", "pdf", "HTML to PDF", "Convert sanitized HTML markup or HTML files into PDF.", (".html", ".htm"), False, False, True, False, "Advanced CSS Grid/Flexbox may render simplistically under xhtml2pdf.", ("md-to-pdf", "text-to-pdf")),
-    ToolDefinition("text-to-pdf", "pdf", "Text to PDF", "Convert plain text files or pasted text into a clean paginated PDF.", (".txt",), False, False, True, False, None, ("pdf-to-text", "md-to-pdf")),
+    ToolDefinition("html-to-pdf", "pdf", "HTML to PDF", "Convert sanitized HTML markup or HTML files into PDF.", (".html", ".htm"), False, False, True, False, "Advanced CSS Grid/Flexbox may render simplistically under xhtml2pdf.", ("markdown-studio", "text-to-pdf")),
+    ToolDefinition("text-to-pdf", "pdf", "Text to PDF", "Convert plain text files or pasted text into a clean paginated PDF.", (".txt",), False, False, True, False, None, ("pdf-to-text", "markdown-studio")),
     ToolDefinition("pdf-to-text", "pdf", "PDF to Text", "Extract clean UTF-8 text from PDF documents.", (".pdf",), False, False, True, False, None, ("pdf-ocr", "text-to-pdf")),
 
     # --- PDF Optimization ---
@@ -91,7 +91,7 @@ TOOL_CATALOG: tuple[ToolDefinition, ...] = (
 
     # --- Image Optimization & Advanced ---
     ToolDefinition("image-compress", "image", "Compress Image", "Optimize image quality, batch compress, or hit a target KB file size with before/after slider.", (".jpg", ".jpeg", ".png", ".webp"), True, False, True, False, None, ("image-exif", "image-convert")),
-    ToolDefinition("image-exif", "image", "Image Metadata & Strip EXIF", "Inspect EXIF camera tags and permanently strip metadata for privacy.", (".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"), True, False, True, False, None, ("image-compress", "file-metadata")),
+    ToolDefinition("image-exif", "image", "Image Metadata & Strip EXIF", "Inspect EXIF camera tags and permanently strip metadata for privacy.", (".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"), True, False, True, False, None, ("image-compress", "file-inspector")),
     ToolDefinition("passport-photo", "image", "Passport Photo Maker", "Create compliant passport/ID crops and printable multi-photo sheets.", (".jpg", ".jpeg", ".png", ".webp"), False, False, True, False, None, ("image-bg-remove", "image-crop")),
     ToolDefinition("qr-generator", "image", "QR Code Generator", "Create customizable PNG/SVG QR codes for URLs, Wi-Fi, or text.", (), False, False, True, False, None, ("qr-scanner", "barcode-generator")),
     ToolDefinition("qr-scanner", "image", "QR Code Scanner", "Decode QR codes directly from uploaded images.", (".jpg", ".jpeg", ".png", ".webp", ".bmp"), False, False, True, False, None, ("qr-generator", "image-ocr")),
@@ -110,9 +110,9 @@ TOOL_CATALOG: tuple[ToolDefinition, ...] = (
     ToolDefinition("doc-compare", "document", "Document Comparison", "Compare two text or DOCX documents side-by-side with line diffs.", (".docx", ".txt", ".md"), True, False, True, False, None, ("pdf-compare", "text-utilities")),
     ToolDefinition("text-utilities", "document", "Text Utilities Suite", "Word/char counter, duplicate remover, case converter, find & replace, and formatter.", (".txt", ".md"), False, True, True, False, None, ("markdown-studio", "doc-compare")),
     ToolDefinition("docx-metadata", "document", "Document Metadata Viewer", "Inspect and edit DOCX author, title, revision, and properties.", (".docx",), False, False, True, False, None, ("pdf-metadata", "docx-viewer")),
-    ToolDefinition("resume-builder", "document", "Resume Builder", "Build a structured professional resume exported to PDF and DOCX.", (), False, False, True, False, None, ("letter-generator", "ai-resume")),
+    ToolDefinition("resume-builder", "document", "Resume Builder", "Build a structured professional resume exported to PDF and DOCX.", (), False, False, True, False, None, ("letter-generator", "ai-assistant")),
     ToolDefinition("invoice-generator", "document", "Invoice Generator", "Generate itemized branded invoices in PDF and DOCX formats.", (), False, False, True, False, None, ("certificate-generator", "expense-tracker")),
-    ToolDefinition("letter-generator", "document", "Letter Generator", "Draft formal business or cover letters exported to PDF and DOCX.", (), False, False, True, False, None, ("resume-builder", "ai-cover-letter")),
+    ToolDefinition("letter-generator", "document", "Letter Generator", "Draft formal business or cover letters exported to PDF and DOCX.", (), False, False, True, False, None, ("resume-builder", "ai-assistant")),
     ToolDefinition("certificate-generator", "document", "Certificate Generator", "Design downloadable achievement certificates in PDF format.", (), False, False, True, False, None, ("invoice-generator", "pdf-sign")),
 
     # --- Excel & Data Tools ---

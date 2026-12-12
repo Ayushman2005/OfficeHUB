@@ -6,16 +6,17 @@ import uuid
 from datetime import timedelta, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Actor, get_optional_actor
-from app.api.v1.jobs import serialize_job
+from app.api.v1.jobs import ACTIVE_INLINE_BLOCKED_MIMES, serialize_job
 from app.core.database import get_db, utcnow
 from app.core.exceptions import AuthenticationError, NotFoundError, ValidationError
+from app.core.rate_limit import limiter
 from app.core.security import generate_opaque_token, hash_password, hash_token, verify_password
 from app.engines import files_engine
 from app.models.files import SharedLink, UploadedFile
@@ -104,6 +105,9 @@ async def inspect_share_link(share_token: str, db: AsyncSession = Depends(get_db
     ).scalar_one_or_none()
     if not rec:
         raise NotFoundError("Shared file is no longer available.")
+    file_exp = rec.expires_at if rec.expires_at.tzinfo else rec.expires_at.replace(tzinfo=timezone.utc)
+    if file_exp <= utcnow():
+        raise NotFoundError("Shared file has expired.")
     return {
         "filename": rec.original_filename,
         "size_bytes": rec.size_bytes,
@@ -114,18 +118,21 @@ async def inspect_share_link(share_token: str, db: AsyncSession = Depends(get_db
 
 
 @router.post("/share/{share_token}/download")
+@limiter.limit("15/minute")
 async def download_shared_file(
+    request: Request,
     share_token: str,
     payload: ShareDownloadRequest,
     db: AsyncSession = Depends(get_db),
 ) -> FileResponse:
+    now = utcnow()
     link = (
         await db.execute(select(SharedLink).where(SharedLink.token_hash == hash_token(share_token)))
     ).scalar_one_or_none()
     if not link:
         raise NotFoundError("Shared link not found.")
     exp = link.expires_at if link.expires_at.tzinfo else link.expires_at.replace(tzinfo=timezone.utc)
-    if exp <= utcnow() or link.download_count >= link.max_downloads:
+    if exp <= now or link.download_count >= link.max_downloads:
         raise NotFoundError("Shared link has expired or reached its download limit.")
     if link.password_hash and not verify_password(payload.password, link.password_hash):
         raise AuthenticationError("Incorrect password for shared link.")
@@ -135,13 +142,36 @@ async def download_shared_file(
     ).scalar_one_or_none()
     if not rec:
         raise NotFoundError("Shared file is no longer available.")
+    file_exp = rec.expires_at if rec.expires_at.tzinfo else rec.expires_at.replace(tzinfo=timezone.utc)
+    if file_exp <= now:
+        raise NotFoundError("Shared file has expired.")
     path = StorageService().resolve_path(rec.stored_path)
     if not path.exists():
         raise NotFoundError("Shared file artifact missing.")
 
-    link.download_count += 1
+    update_res = await db.execute(
+        update(SharedLink)
+        .where(
+            SharedLink.id == link.id,
+            SharedLink.download_count < SharedLink.max_downloads,
+        )
+        .values(download_count=SharedLink.download_count + 1)
+    )
+    if update_res.rowcount != 1:
+        await db.rollback()
+        raise NotFoundError("Shared link has expired or reached its download limit.")
     await db.commit()
-    return FileResponse(path=str(path), media_type=rec.mime_type, filename=rec.original_filename)
+    media_type = "application/octet-stream" if rec.mime_type.lower() in ACTIVE_INLINE_BLOCKED_MIMES else rec.mime_type
+    return FileResponse(
+        path=str(path),
+        media_type=media_type,
+        filename=rec.original_filename,
+        headers={
+            "Content-Disposition": f'attachment; filename="{rec.original_filename}"',
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+        },
+    )
 
 
 @router.post("/run/{tool_slug}", response_model=ProcessingJobOut)

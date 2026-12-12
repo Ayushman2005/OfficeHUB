@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from slowapi import _rate_limit_exceeded_handler
+from fastapi.responses import JSONResponse
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
@@ -30,7 +30,7 @@ from app.api.v1 import (
 )
 from app.core.config import get_settings
 from app.core.database import Base, dispose_engine, get_session_factory, init_engine
-from app.core.exceptions import register_exception_handlers
+from app.core.exceptions import _error_body, register_exception_handlers
 from app.core.logging import configure_logging, get_logger
 from app.core.rate_limit import limiter
 from app.core.security import SecurityHeadersMiddleware
@@ -104,7 +104,14 @@ def create_app() -> FastAPI:
     )
 
     app.state.limiter = limiter
-    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+    async def _rate_limit_handler(_request: Request, _exc: Exception) -> JSONResponse:
+        return JSONResponse(
+            status_code=429,
+            content=_error_body("RATE_LIMIT_EXCEEDED", "Too many requests. Please slow down and try again.", {}),
+        )
+
+    app.add_exception_handler(RateLimitExceeded, _rate_limit_handler)
     app.add_middleware(SlowAPIMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(

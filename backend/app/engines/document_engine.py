@@ -24,9 +24,28 @@ from xhtml2pdf import pisa
 from app.core.exceptions import CorruptedFileError, ValidationError
 from app.engines.common import ProgressCb
 
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _clean_xml_text(text: str) -> str:
+    return _XML_CTRL_RE.sub("", text)
+
 
 def _esc(text: str) -> str:
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    cleaned = _clean_xml_text(text)
+    return cleaned.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _deny_external_link(uri: str, _rel: str) -> str:
+    """Block external HTTP/file resource fetches in xhtml2pdf while permitting data URIs."""
+    if uri.lower().startswith("data:image/"):
+        return uri
+    return ""
+
+
+def _safe_slug(value: str, default: str = "document") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", value).strip("_")
+    return cleaned or default
 
 
 def _extract_docx_text(path: Path) -> str:
@@ -44,9 +63,9 @@ def _extract_docx_text(path: Path) -> str:
 def view_or_save_docx(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
     action = str(params.get("action", "view"))
     if action == "save":
-        title = str(params.get("title", "Document")).strip() or "Document"
-        content_html = str(params.get("html_content", "")).strip()
-        content_text = str(params.get("text_content", "")).strip()
+        title = _clean_xml_text(str(params.get("title", "Document")).strip()) or "Document"
+        content_html = _clean_xml_text(str(params.get("html_content", "")).strip())
+        content_text = _clean_xml_text(str(params.get("text_content", "")).strip())
         progress(40, "Generating formatted DOCX document")
         doc = docx.Document()
         doc.core_properties.title = title
@@ -90,7 +109,7 @@ def view_or_save_docx(inputs: list[Path], params: dict[str, Any], progress: Prog
             "outputs": [
                 {
                     "data": buf.getvalue(),
-                    "filename": f"{re.sub(r'[^A-Za-z0-9_-]+', '_', title)}.docx",
+                    "filename": f"{_safe_slug(title)}.docx",
                     "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 }
             ],
@@ -123,6 +142,8 @@ def view_or_save_docx(inputs: list[Path], params: dict[str, Any], progress: Prog
 
 
 def word_to_txt(inputs: list[Path], _params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
+    if not inputs:
+        raise ValidationError("Upload a DOCX document to extract text.")
     progress(45, "Extracting text from Word document")
     txt = _extract_docx_text(inputs[0])
     return {
@@ -136,6 +157,7 @@ def txt_to_word(inputs: list[Path], params: dict[str, Any], progress: ProgressCb
     raw_text = str(params.get("text_content", ""))
     if not raw_text and inputs:
         raw_text = inputs[0].read_text(encoding="utf-8", errors="replace")
+    raw_text = _clean_xml_text(raw_text)
     if not raw_text.strip():
         raise ValidationError("Provide text or upload a non-empty TXT file.")
 
@@ -167,9 +189,11 @@ def markdown_convert(inputs: list[Path], params: dict[str, Any], progress: Progr
         raise ValidationError("Provide Markdown text or upload a .md file.")
 
     target = str(params.get("target_format", "pdf")).lower()
+    if target not in {"html", "pdf"}:
+        raise ValidationError("Unsupported target format. Choose 'html' or 'pdf'.")
     progress(35, "Rendering Markdown")
-    raw_html = md_lib.markdown(md_text, extensions=["tables", "fenced_code", "toc"])
-    safe_html = nh3.clean(raw_html)
+    raw_html = md_lib.markdown(_clean_xml_text(md_text), extensions=["tables", "fenced_code", "toc"])
+    safe_html = nh3.clean(raw_html, url_schemes={"http", "https", "mailto"})
     full_html = (
         "<!doctype html><html><head><meta charset='utf-8'>"
         "<style>body{font-family:Helvetica,Arial,sans-serif;line-height:1.55;color:#0f172a;padding:24px}"
@@ -186,7 +210,7 @@ def markdown_convert(inputs: list[Path], params: dict[str, Any], progress: Progr
         }
 
     out = io.BytesIO()
-    status = pisa.CreatePDF(full_html, dest=out)
+    status = pisa.CreatePDF(full_html, dest=out, link_callback=_deny_external_link)
     if status.err:
         raise ValidationError("Failed converting Markdown to PDF.")
     return {
@@ -202,9 +226,11 @@ def compare_documents(inputs: list[Path], params: dict[str, Any], progress: Prog
     name_a = "Document A"
     name_b = "Document B"
 
-    if len(inputs) >= 2:
-        name_a, name_b = inputs[0].name, inputs[1].name
+    if len(inputs) >= 1 and not text_a:
+        name_a = inputs[0].name
         text_a = _extract_docx_text(inputs[0]) if inputs[0].suffix.lower() == ".docx" else inputs[0].read_text(encoding="utf-8", errors="replace")
+    if len(inputs) >= 2:
+        name_b = inputs[1].name
         text_b = _extract_docx_text(inputs[1]) if inputs[1].suffix.lower() == ".docx" else inputs[1].read_text(encoding="utf-8", errors="replace")
 
     if not text_a and not text_b:
@@ -263,7 +289,13 @@ def text_utilities(inputs: list[Path], params: dict[str, Any], progress: Progres
         if not find_str:
             raise ValidationError("Enter text to find.")
         if bool(params.get("regex", False)):
-            transformed = re.sub(find_str, rep_str, text)
+            if len(find_str) > 500:
+                raise ValidationError("Regex pattern exceeds maximum length of 500 characters.")
+            try:
+                compiled = re.compile(find_str)
+            except re.error as exc:
+                raise ValidationError(f"Invalid regular expression: {exc}") from exc
+            transformed = compiled.sub(rep_str, text)
         else:
             transformed = text.replace(find_str, rep_str)
     elif op == "format":
@@ -293,6 +325,8 @@ def text_utilities(inputs: list[Path], params: dict[str, Any], progress: Progres
 
 
 def docx_metadata(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
+    if not inputs:
+        raise ValidationError("Upload a DOCX document to inspect metadata.")
     progress(45, "Reading and updating DOCX core properties")
     try:
         doc = docx.Document(str(inputs[0]))
@@ -309,15 +343,15 @@ def docx_metadata(inputs: list[Path], params: dict[str, Any], progress: Progress
         "comments": cp.comments or "",
     }
     if "title" in params and params["title"] is not None:
-        cp.title = str(params["title"])
+        cp.title = _clean_xml_text(str(params["title"]))
     if "author" in params and params["author"] is not None:
-        cp.author = str(params["author"])
+        cp.author = _clean_xml_text(str(params["author"]))
     if "subject" in params and params["subject"] is not None:
-        cp.subject = str(params["subject"])
+        cp.subject = _clean_xml_text(str(params["subject"]))
     if "keywords" in params and params["keywords"] is not None:
-        cp.keywords = str(params["keywords"])
+        cp.keywords = _clean_xml_text(str(params["keywords"]))
     if "comments" in params and params["comments"] is not None:
-        cp.comments = str(params["comments"])
+        cp.comments = _clean_xml_text(str(params["comments"]))
 
     buf = io.BytesIO()
     doc.save(buf)
@@ -374,18 +408,18 @@ def build_resume(_inputs: list[Path], params: dict[str, Any], progress: Progress
 
     # DOCX via python-docx
     wdoc = docx.Document()
-    wdoc.add_heading(name, level=0)
-    wdoc.add_paragraph(f"{headline}\n{contact}")
+    wdoc.add_heading(_clean_xml_text(name), level=0)
+    wdoc.add_paragraph(_clean_xml_text(f"{headline}\n{contact}"))
     for sec_title, body in [("Summary", summary), ("Experience", experience), ("Education", education), ("Skills", skills)]:
         if body:
             wdoc.add_heading(sec_title, level=1)
             for line in body.splitlines():
                 if line.strip():
-                    wdoc.add_paragraph(line)
+                    wdoc.add_paragraph(_clean_xml_text(line))
     doc_buf = io.BytesIO()
     wdoc.save(doc_buf)
 
-    slug_name = re.sub(r"[^A-Za-z0-9_-]+", "_", name)
+    slug_name = _safe_slug(name, "resume")
     return {
         "outputs": [
             {"data": pdf_buf.getvalue(), "filename": f"{slug_name}_resume.pdf", "mime_type": "application/pdf"},
@@ -401,36 +435,61 @@ def build_resume(_inputs: list[Path], params: dict[str, Any], progress: Progress
 
 
 def build_invoice(_inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
-    invoice_no = str(params.get("invoice_number", "INV-2026-001")).strip()
-    sender = str(params.get("sender", "OfficeHub Studio LLC")).strip()
-    client_name = str(params.get("client", "Acme Corporation")).strip()
-    currency = str(params.get("currency", "$")).strip() or "$"
-    tax_rate = float(params.get("tax_percent", 0.0))
-    notes = str(params.get("notes", "Thank you for your business.")).strip()
+    invoice_no = _clean_xml_text(str(params.get("invoice_number", "INV-2026-001")).strip()) or "INV-2026-001"
+    safe_inv = _safe_slug(invoice_no, "invoice")
+    sender = _clean_xml_text(str(params.get("sender", "OfficeHub Studio LLC")).strip())
+    client_name = _clean_xml_text(str(params.get("client", "Acme Corporation")).strip())
+    currency = _clean_xml_text(str(params.get("currency", "$")).strip()) or "$"
+    try:
+        tax_rate = float(params.get("tax_percent", 0.0))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Tax percentage must be a valid number.") from exc
+    if tax_rate < 0 or tax_rate > 100:
+        raise ValidationError("Tax percentage must be between 0 and 100.")
+    notes = _clean_xml_text(str(params.get("notes", "Thank you for your business.")).strip())
     items = params.get("items") or [{"description": "Consulting Services", "qty": 10, "unit_price": 150.0}]
+    if not isinstance(items, list) or not items:
+        raise ValidationError("Invoice must contain at least one line item.")
+    if len(items) > 200:
+        raise ValidationError("Invoice cannot exceed 200 line items.")
 
     progress(45, "Generating itemized Invoice PDF & DOCX")
-    rows = [["Description", "Qty", "Unit Price", "Line Total"]]
+    styles = getSampleStyleSheet()
+    pdf_rows: list[list[Any]] = [["Description", "Qty", "Unit Price", "Line Total"]]
+    docx_rows: list[list[str]] = [["Description", "Qty", "Unit Price", "Line Total"]]
     subtotal = 0.0
     for item in items:
-        desc = str(item.get("description", "Item"))
-        qty = float(item.get("qty", 1))
-        price = float(item.get("unit_price", 0))
+        if not isinstance(item, dict):
+            raise ValidationError("Each invoice item must be an object.")
+        desc = _clean_xml_text(str(item.get("description", "Item")))
+        try:
+            qty = float(item.get("qty", 1))
+            price = float(item.get("unit_price", 0))
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("Item quantity and unit price must be valid numbers.") from exc
+        if qty < 0 or price < 0:
+            raise ValidationError("Item quantity and unit price cannot be negative.")
         line_total = qty * price
         subtotal += line_total
-        rows.append([desc, f"{qty:g}", f"{currency}{price:,.2f}", f"{currency}{line_total:,.2f}"])
+        qty_s = f"{qty:g}"
+        price_s = f"{currency}{price:,.2f}"
+        total_s = f"{currency}{line_total:,.2f}"
+        pdf_rows.append([Paragraph(_esc(desc), styles["BodyText"]), qty_s, price_s, total_s])
+        docx_rows.append([desc, qty_s, price_s, total_s])
 
     tax_amt = subtotal * (tax_rate / 100.0)
     grand_total = subtotal + tax_amt
-    rows.append(["", "", "Subtotal", f"{currency}{subtotal:,.2f}"])
+    pdf_rows.append(["", "", "Subtotal", f"{currency}{subtotal:,.2f}"])
+    docx_rows.append(["", "", "Subtotal", f"{currency}{subtotal:,.2f}"])
     if tax_rate > 0:
-        rows.append(["", "", f"Tax ({tax_rate:g}%)", f"{currency}{tax_amt:,.2f}"])
-    rows.append(["", "", "TOTAL", f"{currency}{grand_total:,.2f}"])
+        pdf_rows.append(["", "", f"Tax ({tax_rate:g}%)", f"{currency}{tax_amt:,.2f}"])
+        docx_rows.append(["", "", f"Tax ({tax_rate:g}%)", f"{currency}{tax_amt:,.2f}"])
+    pdf_rows.append(["", "", "TOTAL", f"{currency}{grand_total:,.2f}"])
+    docx_rows.append(["", "", "TOTAL", f"{currency}{grand_total:,.2f}"])
 
     pdf_buf = io.BytesIO()
     pdf = SimpleDocTemplate(pdf_buf, pagesize=letter, topMargin=48, bottomMargin=48)
-    styles = getSampleStyleSheet()
-    tbl = Table(rows, colWidths=[3.2 * inch, 0.8 * inch, 1.3 * inch, 1.3 * inch])
+    tbl = Table(pdf_rows, colWidths=[3.2 * inch, 0.8 * inch, 1.3 * inch, 1.3 * inch])
     tbl.setStyle(
         TableStyle(
             [
@@ -439,6 +498,7 @@ def build_invoice(_inputs: list[Path], params: dict[str, Any], progress: Progres
                 ("GRID", (0, 0), (-1, len(items)), 0.5, colors.HexColor("#cbd5e1")),
                 ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
                 ("ALIGN", (1, 0), (-1, -1), "RIGHT"),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ]
         )
     )
@@ -455,8 +515,8 @@ def build_invoice(_inputs: list[Path], params: dict[str, Any], progress: Progres
     wdoc = docx.Document()
     wdoc.add_heading(f"Invoice {invoice_no}", level=0)
     wdoc.add_paragraph(f"From: {sender}\nBill To: {client_name}")
-    wt = wdoc.add_table(rows=len(rows), cols=4)
-    for r_idx, r in enumerate(rows):
+    wt = wdoc.add_table(rows=len(docx_rows), cols=4)
+    for r_idx, r in enumerate(docx_rows):
         for c_idx, val in enumerate(r):
             wt.cell(r_idx, c_idx).text = val
     wdoc.add_paragraph(f"\n{notes}")
@@ -465,10 +525,10 @@ def build_invoice(_inputs: list[Path], params: dict[str, Any], progress: Progres
 
     return {
         "outputs": [
-            {"data": pdf_buf.getvalue(), "filename": f"{invoice_no}.pdf", "mime_type": "application/pdf"},
+            {"data": pdf_buf.getvalue(), "filename": f"{safe_inv}.pdf", "mime_type": "application/pdf"},
             {
                 "data": doc_buf.getvalue(),
-                "filename": f"{invoice_no}.docx",
+                "filename": f"{safe_inv}.docx",
                 "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             },
         ],
@@ -478,12 +538,12 @@ def build_invoice(_inputs: list[Path], params: dict[str, Any], progress: Progres
 
 
 def build_letter(_inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
-    sender = str(params.get("sender", "Alex Morgan\n123 Market St")).strip()
-    recipient = str(params.get("recipient", "Hiring Manager\nAcme Corp")).strip()
-    subject = str(params.get("subject", "Application for Senior Role")).strip()
-    salutation = str(params.get("salutation", "Dear Hiring Team,")).strip()
-    body = str(params.get("body", "Thank you for considering my application.")).strip()
-    sign_off = str(params.get("sign_off", "Sincerely,\nAlex Morgan")).strip()
+    sender = _clean_xml_text(str(params.get("sender", "Alex Morgan\n123 Market St")).strip())
+    recipient = _clean_xml_text(str(params.get("recipient", "Hiring Manager\nAcme Corp")).strip())
+    subject = _clean_xml_text(str(params.get("subject", "Application for Senior Role")).strip())
+    salutation = _clean_xml_text(str(params.get("salutation", "Dear Hiring Team,")).strip())
+    body = _clean_xml_text(str(params.get("body", "Thank you for considering my application.")).strip())
+    sign_off = _clean_xml_text(str(params.get("sign_off", "Sincerely,\nAlex Morgan")).strip())
 
     progress(45, "Generating formal letter PDF & DOCX")
     pdf_buf = io.BytesIO()
@@ -519,11 +579,11 @@ def build_letter(_inputs: list[Path], params: dict[str, Any], progress: Progress
 
 
 def build_certificate(_inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
-    recipient = str(params.get("recipient_name", "Alex Morgan")).strip() or "Recipient"
-    title = str(params.get("certificate_title", "Certificate of Achievement")).strip()
-    course = str(params.get("description", "For successfully completing the Advanced Productivity Workshop")).strip()
-    issuer = str(params.get("issuer", "OfficeHub Academy")).strip()
-    issue_date = str(params.get("issue_date", "December 2026")).strip()
+    recipient = _clean_xml_text(str(params.get("recipient_name", "Alex Morgan")).strip()) or "Recipient"
+    title = _clean_xml_text(str(params.get("certificate_title", "Certificate of Achievement")).strip()) or "Certificate of Achievement"
+    course = _clean_xml_text(str(params.get("description", "For successfully completing the Advanced Productivity Workshop")).strip())
+    issuer = _clean_xml_text(str(params.get("issuer", "OfficeHub Academy")).strip())
+    issue_date = _clean_xml_text(str(params.get("issue_date", "December 2026")).strip())
 
     progress(50, "Rendering landscape Certificate PDF")
     buf = io.BytesIO()

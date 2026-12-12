@@ -20,6 +20,7 @@ try {
 } finally {
     Pop-Location -ErrorAction SilentlyContinue
     if ($be -and !$be.HasExited) {
+        taskkill /PID $($be.Id) /T /F 2>$null | Out-Null
         Stop-Process -Id $be.Id -Force -ErrorAction SilentlyContinue
     }
 }

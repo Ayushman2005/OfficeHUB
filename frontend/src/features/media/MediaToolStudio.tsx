@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ToolWorkspace } from '@/components/ToolWorkspace';
 import { useJobRunner } from '@/hooks/useJobRunner';
+import { useProtectedObjectUrl } from '@/utils/download';
 import type { ToolDefinition } from '@/types';
 
 export function MediaToolStudio({ tool }: { tool: ToolDefinition }) {
@@ -171,6 +172,9 @@ export function MediaToolStudio({ tool }: { tool: ToolDefinition }) {
 
   const thumbOut = runner.job?.output_files?.[0];
   const isImageOut = thumbOut?.mime_type?.startsWith('image/');
+  const thumbPreviewUrl = useProtectedObjectUrl(
+    isImageOut && thumbOut ? runner.getDownloadUrl(thumbOut.id, true) : null,
+  );
 
   return (
     <ToolWorkspace
@@ -187,9 +191,9 @@ export function MediaToolStudio({ tool }: { tool: ToolDefinition }) {
         })
       }
       beforeAfterSlot={
-        isImageOut && thumbOut ? (
+        isImageOut && thumbOut && thumbPreviewUrl ? (
           <img
-            src={runner.getDownloadUrl(thumbOut.id, true)}
+            src={thumbPreviewUrl}
             alt={thumbOut.original_filename}
             className="mx-auto max-h-64 rounded-xl border border-[var(--border-subtle)] shadow"
           />

@@ -10,7 +10,8 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { api } from '@/services/api';
+import { toast } from 'sonner';
+import { api, extractApiError } from '@/services/api';
 import { ToolWorkspace } from '@/components/ToolWorkspace';
 import { Card } from '@/components/ui/Primitives';
 import { useJobRunner } from '@/hooks/useJobRunner';
@@ -63,17 +64,26 @@ export function SpreadsheetToolStudio({ tool }: { tool: ToolDefinition }) {
       setInspected(null);
       return;
     }
+    let active = true;
     const form = new FormData();
     form.append('files', files[0]);
     api
       .post<UploadedFileItem[]>('/jobs/upload', form, { headers: { 'Content-Type': 'multipart/form-data' } })
       .then((up) => api.get<InspectionData>(`/spreadsheet/inspect/${up.data[0].id}`))
       .then((res) => {
+        if (!active) return;
         setInspected(res.data);
         setXCol(res.data.columns[0] || '');
         setYCol(res.data.numeric_columns[0] || res.data.columns[1] || '');
       })
-      .catch(() => setInspected(null));
+      .catch((err) => {
+        if (!active) return;
+        setInspected(null);
+        toast.error(extractApiError(err));
+      });
+    return () => {
+      active = false;
+    };
   }, [files, tool.slug]);
 
   const setField = (k: string, v: unknown) => setParams((prev) => ({ ...prev, [k]: v }));

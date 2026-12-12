@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -83,16 +85,19 @@ async def inspect_pdf(
     path = storage.resolve_path(rec.stored_path)
     from app.engines.common import open_fitz_doc
 
-    doc = open_fitz_doc(path)
-    try:
-        pages = [
-            {"page": idx + 1, "width": round(doc[idx].rect.width, 1), "height": round(doc[idx].rect.height, 1)}
-            for idx in range(doc.page_count)
-        ]
-        meta = dict(doc.metadata or {})
-        return {"file_id": str(file_id), "page_count": doc.page_count, "pages": pages, "metadata": meta}
-    finally:
-        doc.close()
+    def _inspect_sync() -> dict[str, Any]:
+        doc = open_fitz_doc(path)
+        try:
+            pages = [
+                {"page": idx + 1, "width": round(doc[idx].rect.width, 1), "height": round(doc[idx].rect.height, 1)}
+                for idx in range(doc.page_count)
+            ]
+            meta = dict(doc.metadata or {})
+            return {"file_id": str(file_id), "page_count": doc.page_count, "pages": pages, "metadata": meta}
+        finally:
+            doc.close()
+
+    return await asyncio.to_thread(_inspect_sync)
 
 
 @router.get("/thumbnail/{file_id}/{page_num}")
@@ -103,22 +108,26 @@ async def pdf_page_thumbnail(
     actor: Actor = Depends(get_optional_actor),
     db: AsyncSession = Depends(get_db),
 ):
-    from fastapi.responses import Response
-
     from app.engines.common import open_fitz_doc
 
     storage = StorageService()
     rec = await storage.get_owned_file(
         db, file_id, user_id=actor.user_id, guest_session_id=actor.guest_session_id
     )
-    doc = open_fitz_doc(storage.resolve_path(rec.stored_path))
-    try:
-        if page_num < 1 or page_num > doc.page_count:
-            raise ValidationError(f"Page {page_num} out of bounds.")
-        pix = doc[page_num - 1].get_pixmap(dpi=dpi)
-        return Response(content=pix.tobytes("png"), media_type="image/png")
-    finally:
-        doc.close()
+    path = storage.resolve_path(rec.stored_path)
+
+    def _render_thumb() -> bytes:
+        doc = open_fitz_doc(path)
+        try:
+            if page_num < 1 or page_num > doc.page_count:
+                raise ValidationError(f"Page {page_num} out of bounds.")
+            pix = doc[page_num - 1].get_pixmap(dpi=dpi)
+            return pix.tobytes("png")
+        finally:
+            doc.close()
+
+    png_bytes = await asyncio.to_thread(_render_thumb)
+    return Response(content=png_bytes, media_type="image/png")
 
 
 @router.post("/run/{tool_slug}", response_model=ProcessingJobOut)

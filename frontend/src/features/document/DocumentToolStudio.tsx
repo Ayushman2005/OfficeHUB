@@ -4,6 +4,7 @@ import { ToolWorkspace } from '@/components/ToolWorkspace';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Primitives';
 import { useJobRunner } from '@/hooks/useJobRunner';
+import { sanitizeHtml } from '@/utils/sanitizeHtml';
 import type { ToolDefinition } from '@/types';
 
 interface InvoiceItem {
@@ -19,7 +20,9 @@ export function DocumentToolStudio({ tool }: { tool: ToolDefinition }) {
 
   const [docxMode, setDocxMode] = useState<'view' | 'edit'>('view');
   const [docTitle, setDocTitle] = useState('OfficeHub Document');
-  const [docHtml, setDocHtml] = useState('<h1>Project Proposal</h1><p>Write or edit formatted content here and export directly to DOCX.</p>');
+  const docHtmlDraftRef = useRef(
+    '<h1>Project Proposal</h1><p>Write or edit formatted content here and export directly to DOCX.</p>',
+  );
 
   const [markdown, setMarkdown] = useState(
     '# OfficeHub Markdown Studio\n\nWrite **clean Markdown** with live preview.\n\n- Export to sanitized HTML\n- Export to paginated PDF\n\n| Metric | Value |\n| --- | --- |\n| Status | Ready |',
@@ -96,10 +99,17 @@ export function DocumentToolStudio({ tool }: { tool: ToolDefinition }) {
     return { words, chars, noSpaces, lines };
   }, [textInput]);
 
+  useEffect(() => {
+    if (tool.slug === 'docx-viewer' && docxMode === 'edit' && editorRef.current) {
+      editorRef.current.innerHTML = sanitizeHtml(docHtmlDraftRef.current);
+    }
+  }, [tool.slug, docxMode]);
+
   const liveMdPreviewHtml = useMemo(() => {
-    return markdown
+    const raw = markdown
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
       .replace(/^### (.*)$/gm, '<h3>$1</h3>')
       .replace(/^## (.*)$/gm, '<h2>$1</h2>')
       .replace(/^# (.*)$/gm, '<h1>$1</h1>')
@@ -108,25 +118,30 @@ export function DocumentToolStudio({ tool }: { tool: ToolDefinition }) {
       .replace(/`(.*?)`/g, '<code>$1</code>')
       .replace(/^- (.*)$/gm, '<li>$1</li>')
       .replace(/\n\n/g, '<br/><br/>');
+    return sanitizeHtml(raw);
   }, [markdown]);
 
+  const optionalUploadTool =
+    tool.slug === 'markdown-studio' || tool.slug === 'txt-to-word' || tool.slug === 'doc-compare';
+
   const noUploadRequired =
-    tool.slug === 'markdown-studio' ||
+    (tool.slug === 'markdown-studio' && Boolean(markdown.trim())) ||
     tool.slug === 'text-utilities' ||
-    tool.slug === 'doc-compare' ||
+    (tool.slug === 'doc-compare' && Boolean(cmpA.trim() || cmpB.trim())) ||
     tool.slug === 'resume-builder' ||
     tool.slug === 'invoice-generator' ||
     tool.slug === 'letter-generator' ||
     tool.slug === 'certificate-generator' ||
-    tool.slug === 'txt-to-word' ||
+    (tool.slug === 'txt-to-word' && Boolean(textInput.trim())) ||
     (tool.slug === 'docx-viewer' && docxMode === 'edit');
 
   const handleExecute = () => {
     let parameters: Record<string, unknown> = {};
     if (tool.slug === 'docx-viewer') {
+      const currentHtml = sanitizeHtml(editorRef.current?.innerHTML || docHtmlDraftRef.current);
       parameters =
         docxMode === 'edit'
-          ? { action: 'save', title: docTitle, html_content: editorRef.current?.innerHTML || docHtml }
+          ? { action: 'save', title: docTitle, html_content: currentHtml }
           : { action: 'view' };
     } else if (tool.slug === 'markdown-studio') {
       parameters = { markdown_content: markdown, target_format: mdFormat };
@@ -165,7 +180,9 @@ export function DocumentToolStudio({ tool }: { tool: ToolDefinition }) {
 
   const formatCmd = (cmd: string, val?: string) => {
     document.execCommand(cmd, false, val);
-    if (editorRef.current) setDocHtml(editorRef.current.innerHTML);
+    if (editorRef.current) {
+      docHtmlDraftRef.current = editorRef.current.innerHTML;
+    }
   };
 
   const renderOptions = () => {
@@ -212,7 +229,9 @@ export function DocumentToolStudio({ tool }: { tool: ToolDefinition }) {
                   ref={editorRef}
                   contentEditable
                   suppressContentEditableWarning
-                  dangerouslySetInnerHTML={{ __html: docHtml }}
+                  onInput={(e) => {
+                    docHtmlDraftRef.current = e.currentTarget.innerHTML;
+                  }}
                   className="prose prose-sm min-h-[220px] max-w-none rounded-2xl border border-[var(--border-subtle)] bg-white p-4 text-zinc-950 outline-none focus:border-zinc-950 dark:bg-zinc-950 dark:text-zinc-100 dark:focus:border-white"
                 />
               </div>
@@ -560,10 +579,11 @@ export function DocumentToolStudio({ tool }: { tool: ToolDefinition }) {
     const meta = runner.job?.result_metadata;
     if (!meta) return null;
     if (typeof meta.html === 'string') {
+      const cleanPreview = sanitizeHtml(meta.html);
       return (
         <div
           className="prose prose-sm max-h-72 max-w-none overflow-auto rounded-2xl border border-[var(--border-subtle)] bg-white p-4 text-zinc-950"
-          dangerouslySetInnerHTML={{ __html: meta.html }}
+          dangerouslySetInnerHTML={{ __html: cleanPreview }}
         />
       );
     }
@@ -591,6 +611,7 @@ export function DocumentToolStudio({ tool }: { tool: ToolDefinition }) {
       files={files}
       setFiles={setFiles}
       requireFiles={!noUploadRequired}
+      optionalFiles={optionalUploadTool}
       onExecute={handleExecute}
       beforeAfterSlot={renderResultExtras()}
     >

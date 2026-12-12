@@ -3,11 +3,24 @@ import axios, { type AxiosError, type InternalAxiosRequestConfig } from 'axios';
 export const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || '/api/v1';
 
-export const WS_BASE_URL =
-  import.meta.env.VITE_WS_BASE_URL ||
-  `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/api/v1`;
+function deriveWsBaseUrl(): string {
+  if (import.meta.env.VITE_WS_BASE_URL) return import.meta.env.VITE_WS_BASE_URL;
+  if (API_BASE_URL.startsWith('http://') || API_BASE_URL.startsWith('https://')) {
+    return API_BASE_URL.replace(/^http/i, 'ws');
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+  const normalized = API_BASE_URL.startsWith('/') ? API_BASE_URL : `/${API_BASE_URL}`;
+  return `${proto}://${window.location.host}${normalized}`;
+}
+
+export const WS_BASE_URL = deriveWsBaseUrl();
 
 let accessTokenMemory: string | null = null;
+let authFailureHandler: (() => void) | null = null;
+
+export function setOnAuthFailure(handler: (() => void) | null): void {
+  authFailureHandler = handler;
+}
 
 export function setAccessToken(token: string | null): void {
   accessTokenMemory = token;
@@ -42,7 +55,9 @@ api.interceptors.response.use(
       !original._retry &&
       !original.url?.includes('/auth/login') &&
       !original.url?.includes('/auth/refresh') &&
-      !original.url?.includes('/auth/register')
+      !original.url?.includes('/auth/register') &&
+      !original.url?.includes('/auth/guest') &&
+      !original.url?.includes('/files/share/')
     ) {
       original._retry = true;
       if (!refreshPromise) {
@@ -58,6 +73,7 @@ api.interceptors.response.use(
           })
           .catch(() => {
             setAccessToken(null);
+            authFailureHandler?.();
             return null;
           })
           .finally(() => {

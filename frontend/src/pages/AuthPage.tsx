@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import { Lock, Mail, User as UserIcon } from 'lucide-react';
 import { OfficeHubLogo } from '@/components/OfficeHubLogo';
@@ -11,15 +11,43 @@ import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Primitives';
 
 export function AuthPage() {
-  const [mode, setMode] = useState<'login' | 'register' | 'forgot'>('login');
+  const location = useLocation();
+  const [searchParams] = useSearchParams();
+  const routeToken = searchParams.get('token') || '';
+  const initialMode = location.pathname.includes('reset-password')
+    ? 'reset'
+    : location.pathname.includes('verify-email')
+      ? 'verify'
+      : 'login';
+
+  const [mode, setMode] = useState<'login' | 'register' | 'forgot' | 'reset' | 'verify'>(initialMode);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
   const [resetNote, setResetNote] = useState<string | null>(null);
-  const { login, register, loginWithFirebaseGoogle, loading } = useAuthStore();
+  const { login, register, loginWithFirebaseGoogle, initialize, loading } = useAuthStore();
   const { data: caps } = useRuntimeCapabilities();
   const navigate = useNavigate();
   const firebaseReady = Boolean(getEnvFirebaseConfig() || caps?.firebase_auth_enabled);
+
+  useEffect(() => {
+    if (location.pathname.includes('verify-email') && routeToken) {
+      setMode('verify');
+      api
+        .post('/auth/verify-email', { token: routeToken })
+        .then(async () => {
+          setResetNote('Your email has been verified. You can now sign in.');
+          await initialize();
+          toast.success('Email verified successfully');
+        })
+        .catch((err) => {
+          setResetNote(extractApiError(err));
+        });
+    } else if (location.pathname.includes('reset-password')) {
+      setMode('reset');
+      setResetNote(null);
+    }
+  }, [initialize, location.pathname, routeToken]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -33,9 +61,27 @@ export function AuthPage() {
         const previewToken = await register(email, password, fullName);
         toast.success('Account created!');
         if (previewToken) {
-          await api.post('/auth/verify-email', { token: previewToken });
+          await api.post('/auth/verify-email', { token: previewToken }).catch(() => undefined);
         }
         navigate('/dashboard');
+      } else if (mode === 'reset') {
+        if (!routeToken) {
+          toast.error('Reset token is missing from the URL.');
+          return;
+        }
+        await api.post('/auth/reset-password', { token: routeToken, new_password: password });
+        toast.success('Password updated! Please sign in with your new password.');
+        setPassword('');
+        setMode('login');
+        navigate('/auth');
+      } else if (mode === 'verify') {
+        if (routeToken) {
+          await api.post('/auth/verify-email', { token: routeToken });
+          setResetNote('Your email has been verified. You can now sign in.');
+          toast.success('Email verified');
+        }
+        setMode('login');
+        navigate('/auth');
       } else {
         const res = await api.post('/auth/forgot-password', { email });
         setResetNote(res.data.message);
@@ -76,7 +122,15 @@ export function AuthPage() {
             <OfficeHubLogo variant="stacked" size="sm" />
           </div>
           <h1 className="text-xl font-bold text-zinc-950 dark:text-white">
-            {mode === 'login' ? 'Sign in to OfficeHub' : mode === 'register' ? 'Create your account' : 'Reset password'}
+            {mode === 'login'
+              ? 'Sign in to OfficeHub'
+              : mode === 'register'
+                ? 'Create your account'
+                : mode === 'reset'
+                  ? 'Set a new password'
+                  : mode === 'verify'
+                    ? 'Email Verification'
+                    : 'Reset password'}
           </h1>
           <p className="mt-1 text-xs text-zinc-500">
             Save favorites, sync workflows, notes, tasks, and processing history.
@@ -100,24 +154,43 @@ export function AuthPage() {
             </div>
           )}
 
-          <div>
-            <label className="mb-1 block text-xs font-medium">Email</label>
-            <div className="relative">
-              <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
-              <input
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@company.com"
-                className="h-11 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] pl-9 pr-3 text-base outline-none transition-colors focus:border-zinc-950 sm:h-10 sm:text-sm dark:focus:border-white"
-              />
-            </div>
-          </div>
-
-          {mode !== 'forgot' && (
+          {mode !== 'forgot' && mode !== 'reset' && mode !== 'verify' ? (
             <div>
-              <label className="mb-1 block text-xs font-medium">Password</label>
+              <label className="mb-1 block text-xs font-medium">Email</label>
+              <div className="relative">
+                <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
+                <input
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@company.com"
+                  className="h-11 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] pl-9 pr-3 text-base outline-none transition-colors focus:border-zinc-950 sm:h-10 sm:text-sm dark:focus:border-white"
+                />
+              </div>
+            </div>
+          ) : mode === 'forgot' ? (
+            <div>
+              <label className="mb-1 block text-xs font-medium">Email</label>
+              <div className="relative">
+                <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
+                <input
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@company.com"
+                  className="h-11 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] pl-9 pr-3 text-base outline-none transition-colors focus:border-zinc-950 sm:h-10 sm:text-sm dark:focus:border-white"
+                />
+              </div>
+            </div>
+          ) : null}
+
+          {mode !== 'forgot' && mode !== 'verify' && (
+            <div>
+              <label className="mb-1 block text-xs font-medium">
+                {mode === 'reset' ? 'New Password' : 'Password'}
+              </label>
               <div className="relative">
                 <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
                 <input
@@ -140,11 +213,19 @@ export function AuthPage() {
           )}
 
           <Button type="submit" disabled={loading} className="w-full">
-            {mode === 'login' ? 'Sign In' : mode === 'register' ? 'Create Account' : 'Send Reset Link'}
+            {mode === 'login'
+              ? 'Sign In'
+              : mode === 'register'
+                ? 'Create Account'
+                : mode === 'reset'
+                  ? 'Update Password'
+                  : mode === 'verify'
+                    ? 'Continue to Sign In'
+                    : 'Send Reset Link'}
           </Button>
         </form>
 
-        {mode !== 'forgot' && (
+        {(mode === 'login' || mode === 'register') && (
           <div className="space-y-3">
             <div className="flex items-center gap-3">
               <div className="h-px flex-1 bg-[var(--border-subtle)]" />

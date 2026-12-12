@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +13,42 @@ import pandas as pd
 
 from app.core.exceptions import CorruptedFileError, ValidationError
 from app.engines.common import ProgressCb
+from app.utils.file_security import validate_zip_archive
+
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _clean_json_val(v: Any) -> Any:
+    if isinstance(v, float):
+        return None if (math.isnan(v) or math.isinf(v)) else round(v, 4)
+    if isinstance(v, pd.Timestamp):
+        return v.isoformat()
+    if hasattr(v, "item"):
+        return _clean_json_val(v.item())
+    if pd.isna(v):
+        return None
+    return v
+
+
+def _sanitize_cell_str(v: Any) -> Any:
+    if isinstance(v, str):
+        cleaned = _XML_CTRL_RE.sub("", v)
+        if cleaned.startswith(_FORMULA_PREFIXES):
+            return f"'{cleaned}"
+        return cleaned
+    return v
+
+
+def _prepare_export_df(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    for col in out.columns:
+        if isinstance(out[col].dtype, pd.DatetimeTZDtype):
+            out[col] = out[col].dt.tz_localize(None)
+        elif out[col].dtype == object or pd.api.types.is_string_dtype(out[col].dtype):
+            out[col] = out[col].map(_sanitize_cell_str)
+    out.columns = [_sanitize_cell_str(str(c)) for c in out.columns]
+    return out
 
 
 def load_dataframe(path: Path, sheet_name: str | int | None = 0) -> tuple[pd.DataFrame, list[str]]:
@@ -18,18 +56,24 @@ def load_dataframe(path: Path, sheet_name: str | int | None = 0) -> tuple[pd.Dat
     ext = path.suffix.lower()
     try:
         if ext in (".xlsx", ".xls"):
-            xl = pd.ExcelFile(path)
-            sheets = [str(s) for s in xl.sheet_names]
-            target = sheet_name if (isinstance(sheet_name, str) and sheet_name in sheets) else (sheets[0] if sheets else 0)
-            df = pd.read_excel(xl, sheet_name=target)
-            return df, sheets
+            if ext == ".xlsx":
+                validate_zip_archive(path)
+            with pd.ExcelFile(path) as xl:
+                sheets = [str(s) for s in xl.sheet_names]
+                target = sheet_name if (isinstance(sheet_name, str) and sheet_name in sheets) else (sheets[0] if sheets else 0)
+                df = pd.read_excel(xl, sheet_name=target)
+                return df, sheets
         if ext == ".csv":
             return pd.read_csv(path), ["Sheet1"]
         if ext == ".json":
             raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
             if isinstance(raw, dict):
                 raw = [raw]
+            elif not isinstance(raw, list):
+                raise ValidationError("JSON dataset must be an array of objects or a JSON object.")
             return pd.json_normalize(raw), ["JSON"]
+    except ValidationError:
+        raise
     except Exception as exc:
         raise CorruptedFileError(f"Could not parse tabular data from '{path.name}': {exc}") from exc
     raise ValidationError(f"Unsupported data format '{ext}'.")
@@ -50,20 +94,26 @@ def inspect_spreadsheet(path: Path, sheet_name: str | None = None) -> dict[str, 
             "unique": int(s.nunique(dropna=True)),
         }
         if str(col) in numeric_cols and s.notna().any():
-            entry.update(
-                {
-                    "mean": round(float(s.mean()), 4),
-                    "median": round(float(s.median()), 4),
-                    "std": round(float(s.std()), 4) if s.notna().sum() > 1 else 0.0,
-                    "min": round(float(s.min()), 4),
-                    "max": round(float(s.max()), 4),
-                }
-            )
+            finite_s = s.replace([float("inf"), float("-inf")], float("nan")).dropna()
+            if not finite_s.empty:
+                std_val = _clean_json_val(float(finite_s.std())) if len(finite_s) > 1 else 0.0
+                entry.update(
+                    {
+                        "mean": _clean_json_val(float(finite_s.mean())),
+                        "median": _clean_json_val(float(finite_s.median())),
+                        "std": 0.0 if std_val is None else std_val,
+                        "min": _clean_json_val(float(finite_s.min())),
+                        "max": _clean_json_val(float(finite_s.max())),
+                    }
+                )
+            else:
+                entry.update({"mean": None, "median": None, "std": None, "min": None, "max": None})
         stats.append(entry)
 
     preview_df = df.head(200).astype(object).fillna("")
     rows = preview_df.astype(str).to_dict(orient="records")
-    chart_rows = df.head(50).fillna(0).to_dict(orient="records")
+    raw_chart = df.head(50).fillna(0).to_dict(orient="records")
+    chart_rows = [{str(k): _clean_json_val(v) for k, v in rec.items()} for rec in raw_chart]
 
     return {
         "sheets": sheets,
@@ -109,12 +159,18 @@ def _apply_dataframe_transforms(df: pd.DataFrame, params: dict[str, Any]) -> pd.
                 out = out[out[f_col].astype(str).str.contains(f_val, case=False, na=False)]
             elif f_op in ("gt", "lt"):
                 num_series = pd.to_numeric(out[f_col], errors="coerce")
-                threshold = float(f_val)
+                try:
+                    threshold = float(f_val)
+                except ValueError as exc:
+                    raise ValidationError("Numeric filter requires a valid numeric threshold.") from exc
                 out = out[num_series > threshold] if f_op == "gt" else out[num_series < threshold]
 
     sort_col = str(params.get("sort_by", "")).strip()
     if sort_col and sort_col in out.columns:
-        out = out.sort_values(by=sort_col, ascending=bool(params.get("sort_asc", True)), kind="mergesort")
+        try:
+            out = out.sort_values(by=sort_col, ascending=bool(params.get("sort_asc", True)), kind="mergesort")
+        except TypeError as exc:
+            raise ValidationError(f"Column '{sort_col}' contains incompatible types for sorting.") from exc
 
     return out
 
@@ -128,14 +184,16 @@ def transform_spreadsheet(inputs: list[Path], params: dict[str, Any], progress: 
     target = str(params.get("output_format", "xlsx")).lower()
     progress(75, f"Exporting dataset as {target.upper()}")
     if target == "csv":
-        data = cleaned.to_csv(index=False).encode("utf-8")
+        export_df = _prepare_export_df(cleaned)
+        data = export_df.to_csv(index=False).encode("utf-8")
         filename, mime = f"{inputs[0].stem}_processed.csv", "text/csv"
     elif target == "json":
         data = cleaned.to_json(orient="records", indent=2, date_format="iso").encode("utf-8")
         filename, mime = f"{inputs[0].stem}_processed.json", "application/json"
     else:
+        export_df = _prepare_export_df(cleaned)
         buf = io.BytesIO()
-        cleaned.to_excel(buf, index=False, engine="openpyxl")
+        export_df.to_excel(buf, index=False, engine="openpyxl")
         data = buf.getvalue()
         filename, mime = f"{inputs[0].stem}_processed.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -146,7 +204,7 @@ def transform_spreadsheet(inputs: list[Path], params: dict[str, Any], progress: 
             "rows_before": int(len(df)),
             "rows_after": int(len(cleaned)),
             "columns": [str(c) for c in cleaned.columns],
-            "preview_rows": cleaned.head(100).fillna("").astype(str).to_dict(orient="records"),
+            "preview_rows": cleaned.head(100).astype(object).fillna("").astype(str).to_dict(orient="records"),
         },
         "engine_used": "pandas+openpyxl",
     }
@@ -164,11 +222,14 @@ def merge_excel_files(inputs: list[Path], params: dict[str, Any], progress: Prog
             for idx, p in enumerate(inputs):
                 progress(int(15 + (idx / len(inputs)) * 75), f"Adding sheet from {p.name}")
                 df, _ = load_dataframe(p)
-                name = p.stem[:28] or f"Sheet_{idx + 1}"
+                base_name = re.sub(r"[\\/*?:\[\]]+", "_", p.stem)[:28].strip() or f"Sheet_{idx + 1}"
+                name = base_name
+                suffix = 2
                 while name in used_names:
-                    name = f"{name[:25]}_{idx + 1}"
+                    name = f"{base_name[:25]}_{suffix}"
+                    suffix += 1
                 used_names.add(name)
-                df.to_excel(writer, sheet_name=name, index=False)
+                _prepare_export_df(df).to_excel(writer, sheet_name=name, index=False)
         total_rows = 0
     else:
         frames: list[pd.DataFrame] = []
@@ -177,7 +238,7 @@ def merge_excel_files(inputs: list[Path], params: dict[str, Any], progress: Prog
             df, _ = load_dataframe(p)
             frames.append(df)
         merged = pd.concat(frames, ignore_index=True)
-        merged.to_excel(buf, index=False, engine="openpyxl")
+        _prepare_export_df(merged).to_excel(buf, index=False, engine="openpyxl")
         total_rows = len(merged)
 
     return {
@@ -195,27 +256,43 @@ def merge_excel_files(inputs: list[Path], params: dict[str, Any], progress: Prog
 
 def split_excel_sheets(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
     target = str(params.get("output_format", "xlsx")).lower()
-    xl = pd.ExcelFile(inputs[0])
+    if inputs[0].suffix.lower() == ".xlsx":
+        validate_zip_archive(inputs[0])
     outputs: list[dict[str, Any]] = []
-    for idx, sheet_name in enumerate(xl.sheet_names):
-        progress(int(15 + (idx / max(1, len(xl.sheet_names))) * 80), f"Splitting sheet '{sheet_name}'")
-        df = pd.read_excel(xl, sheet_name=sheet_name)
-        safe_sheet = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(sheet_name))
-        if target == "csv":
-            outputs.append({"data": df.to_csv(index=False).encode("utf-8"), "filename": f"{safe_sheet}.csv", "mime_type": "text/csv"})
-        else:
-            buf = io.BytesIO()
-            df.to_excel(buf, sheet_name=str(sheet_name)[:31], index=False, engine="openpyxl")
-            outputs.append(
-                {
-                    "data": buf.getvalue(),
-                    "filename": f"{safe_sheet}.xlsx",
-                    "mime_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                }
-            )
+    sheet_names: list[str] = []
+    try:
+        with pd.ExcelFile(inputs[0]) as xl:
+            sheet_names = [str(s) for s in xl.sheet_names]
+            used_files: set[str] = set()
+            for idx, sheet_name in enumerate(xl.sheet_names):
+                progress(int(15 + (idx / max(1, len(xl.sheet_names))) * 80), f"Splitting sheet '{sheet_name}'")
+                df = _prepare_export_df(pd.read_excel(xl, sheet_name=sheet_name))
+                base_safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(sheet_name)) or f"sheet_{idx + 1}"
+                safe_sheet = base_safe
+                suffix = 2
+                while safe_sheet in used_files:
+                    safe_sheet = f"{base_safe}_{suffix}"
+                    suffix += 1
+                used_files.add(safe_sheet)
+                if target == "csv":
+                    outputs.append({"data": df.to_csv(index=False).encode("utf-8"), "filename": f"{safe_sheet}.csv", "mime_type": "text/csv"})
+                else:
+                    buf = io.BytesIO()
+                    df.to_excel(buf, sheet_name=str(sheet_name)[:31], index=False, engine="openpyxl")
+                    outputs.append(
+                        {
+                            "data": buf.getvalue(),
+                            "filename": f"{safe_sheet}.xlsx",
+                            "mime_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        }
+                    )
+    except ValidationError:
+        raise
+    except Exception as exc:
+        raise CorruptedFileError(f"Could not read sheets from workbook '{inputs[0].name}'.") from exc
 
     return {
         "outputs": outputs,
-        "metadata": {"sheet_count": len(outputs), "sheets": [str(s) for s in xl.sheet_names]},
+        "metadata": {"sheet_count": len(outputs), "sheets": sheet_names},
         "engine_used": "pandas+openpyxl",
     }

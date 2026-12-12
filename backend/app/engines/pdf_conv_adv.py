@@ -14,7 +14,7 @@ import nh3
 import openpyxl
 import pdfplumber
 import pymupdf as fitz
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageOps
 from pptx import Presentation
 from pptx.util import Inches, Pt
 from reportlab.lib import colors
@@ -23,7 +23,7 @@ from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from xhtml2pdf import pisa
 
-from app.core.exceptions import ValidationError
+from app.core.exceptions import CorruptedFileError, ValidationError
 from app.engines.common import (
     ProgressCb,
     open_fitz_doc,
@@ -31,6 +31,25 @@ from app.engines.common import (
     run_ocr_on_image,
     run_soffice_convert,
 )
+from app.utils.file_security import validate_zip_archive
+
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _clean_xml(text: str) -> str:
+    return _XML_CTRL_RE.sub("", text)
+
+
+def _esc_pdf_text(text: str) -> str:
+    return _clean_xml(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _deny_external_link(uri: str, _rel: str) -> str:
+    if uri.lower().startswith("data:image/"):
+        return uri
+    return ""
 
 
 def pdf_to_word(inputs: list[Path], _params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
@@ -40,11 +59,14 @@ def pdf_to_word(inputs: list[Path], _params: dict[str, Any], progress: ProgressC
     progress(25, "Converting PDF layout and tables to DOCX")
     with tempfile.TemporaryDirectory() as tmpdir:
         out_path = Path(tmpdir) / "converted.docx"
-        cv = Converter(str(inputs[0]))
         try:
-            cv.convert(str(out_path))
-        finally:
-            cv.close()
+            cv = Converter(str(inputs[0]))
+            try:
+                cv.convert(str(out_path))
+            finally:
+                cv.close()
+        except Exception as exc:
+            raise CorruptedFileError("Failed converting PDF to Word document.") from exc
         data = out_path.read_bytes()
     return {
         "outputs": [
@@ -69,14 +91,17 @@ def word_to_pdf(inputs: list[Path], _params: dict[str, Any], progress: ProgressC
             "engine_used": "libreoffice-headless",
         }
 
-    doc = docx.Document(str(inputs[0]))
+    try:
+        doc = docx.Document(str(inputs[0]))
+    except Exception as exc:
+        raise CorruptedFileError("Unable to open Word document for PDF conversion.") from exc
     buf = io.BytesIO()
     pdf_doc = SimpleDocTemplate(buf, pagesize=letter, topMargin=54, bottomMargin=54, leftMargin=54, rightMargin=54)
     styles = getSampleStyleSheet()
     story: list[Any] = []
 
     for para in doc.paragraphs:
-        txt = para.text.strip()
+        txt = _clean_xml(para.text.strip())
         if not txt:
             story.append(Spacer(1, 8))
             continue
@@ -84,12 +109,12 @@ def word_to_pdf(inputs: list[Path], _params: dict[str, Any], progress: ProgressC
         style = styles["Heading1"] if "heading 1" in style_name else (
             styles["Heading2"] if "heading 2" in style_name else styles["BodyText"]
         )
-        safe_txt = txt.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        safe_txt = _esc_pdf_text(txt)
         story.append(Paragraph(safe_txt, style))
         story.append(Spacer(1, 6))
 
     for tbl in doc.tables:
-        rows = [[cell.text.strip() for cell in row.cells] for row in tbl.rows]
+        rows = [[Paragraph(_esc_pdf_text(cell.text.strip()), styles["BodyText"]) for cell in row.cells] for row in tbl.rows]
         if rows:
             t = Table(rows, repeatRows=1)
             t.setStyle(
@@ -168,7 +193,10 @@ def ppt_to_pdf(inputs: list[Path], _params: dict[str, Any], progress: ProgressCb
             "engine_used": "libreoffice-headless",
         }
 
-    prs = Presentation(str(inputs[0]))
+    try:
+        prs = Presentation(str(inputs[0]))
+    except Exception as exc:
+        raise CorruptedFileError("Unable to open PowerPoint file for PDF conversion.") from exc
     buf = io.BytesIO()
     pdf_doc = SimpleDocTemplate(buf, pagesize=letter, topMargin=42, bottomMargin=42)
     styles = getSampleStyleSheet()
@@ -180,9 +208,9 @@ def ppt_to_pdf(inputs: list[Path], _params: dict[str, Any], progress: ProgressCb
         for shape in slide.shapes:
             if shape.has_text_frame:
                 for para in shape.text_frame.paragraphs:
-                    txt = para.text.strip()
+                    txt = _clean_xml(para.text.strip())
                     if txt:
-                        safe_txt = txt.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                        safe_txt = _esc_pdf_text(txt)
                         story.append(Paragraph(safe_txt, styles["BodyText"]))
                         story.append(Spacer(1, 4))
         story.append(Spacer(1, 16))
@@ -211,10 +239,17 @@ def excel_to_pdf(inputs: list[Path], _params: dict[str, Any], progress: Progress
 
     ext = inputs[0].suffix.lower()
     sheets: dict[str, pd.DataFrame] = {}
-    if ext == ".csv":
-        sheets["Sheet1"] = pd.read_csv(inputs[0])
-    else:
-        sheets = pd.read_excel(inputs[0], sheet_name=None)
+    try:
+        if ext == ".csv":
+            sheets["Sheet1"] = pd.read_csv(inputs[0])
+        else:
+            if ext == ".xlsx":
+                validate_zip_archive(inputs[0])
+            sheets = pd.read_excel(inputs[0], sheet_name=None)
+    except ValidationError:
+        raise
+    except Exception as exc:
+        raise CorruptedFileError(f"Could not read spreadsheet '{inputs[0].name}'.") from exc
 
     buf = io.BytesIO()
     pdf_doc = SimpleDocTemplate(buf, pagesize=letter, leftMargin=28, rightMargin=28, topMargin=36, bottomMargin=36)
@@ -222,10 +257,10 @@ def excel_to_pdf(inputs: list[Path], _params: dict[str, Any], progress: Progress
     story: list[Any] = []
 
     for sheet_name, df in sheets.items():
-        story.append(Paragraph(f"Sheet: {sheet_name}", styles["Heading2"]))
+        story.append(Paragraph(f"Sheet: {_esc_pdf_text(str(sheet_name))}", styles["Heading2"]))
         story.append(Spacer(1, 6))
         limited = df.head(200).iloc[:, :10].fillna("")
-        data = [[str(c) for c in limited.columns]] + [[str(v)[:40] for v in row] for row in limited.to_numpy()]
+        data = [[_clean_xml(str(c)) for c in limited.columns]] + [[_clean_xml(str(v))[:40] for v in row] for row in limited.to_numpy()]
         tbl = Table(data, repeatRows=1)
         tbl.setStyle(
             TableStyle(
@@ -264,7 +299,13 @@ def pdf_tables_to_excel(inputs: list[Path], _params: dict[str, Any], progress: P
                 if tables_found == 1:
                     ws.title = f"P{idx}_T{t_idx}"[:31]
                 for row in table:
-                    ws.append([cell if cell is not None else "" for cell in row])
+                    cleaned_row: list[str] = []
+                    for cell in row:
+                        val = _clean_xml(cell) if cell is not None else ""
+                        if val.startswith(_FORMULA_PREFIXES):
+                            val = f"'{val}"
+                        cleaned_row.append(val)
+                    ws.append(cleaned_row)
 
     if tables_found == 0:
         raise ValidationError("No structured tables were detected in this PDF.")
@@ -288,30 +329,44 @@ def images_to_pdf(inputs: list[Path], _params: dict[str, Any], progress: Progres
     if not inputs:
         raise ValidationError("Upload at least one image file.")
     pil_pages: list[Image.Image] = []
-    for idx, p in enumerate(inputs):
-        progress(int(15 + (idx / len(inputs)) * 70), f"Loading image {idx + 1}")
-        img = Image.open(p)
-        if img.mode in ("RGBA", "LA", "P"):
-            bg = Image.new("RGB", img.size, (255, 255, 255))
-            if img.mode == "P":
-                img = img.convert("RGBA")
-            bg.paste(img, mask=img.split()[-1] if "A" in img.mode else None)
-            img = bg
-        elif img.mode != "RGB":
-            img = img.convert("RGB")
-        pil_pages.append(img)
+    try:
+        for idx, p in enumerate(inputs):
+            progress(int(15 + (idx / len(inputs)) * 70), f"Loading image {idx + 1}")
+            try:
+                with Image.open(p) as raw:
+                    raw.load()
+                    transposed = ImageOps.exif_transpose(raw)
+                    img = transposed.copy() if transposed is raw else transposed
+            except Exception as exc:
+                raise CorruptedFileError(f"Could not decode image '{p.name}'.") from exc
+            if img.mode in ("RGBA", "LA", "P", "PA"):
+                bg = Image.new("RGB", img.size, (255, 255, 255))
+                if img.mode in ("P", "PA"):
+                    img = img.convert("RGBA")
+                bg.paste(img, mask=img.split()[-1] if "A" in img.mode else None)
+                img = bg
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+            pil_pages.append(img)
 
-    out = io.BytesIO()
-    pil_pages[0].save(out, format="PDF", save_all=True, append_images=pil_pages[1:], resolution=150.0)
+        out = io.BytesIO()
+        pil_pages[0].save(out, format="PDF", save_all=True, append_images=pil_pages[1:], resolution=150.0)
+        page_count = len(pil_pages)
+    finally:
+        for im in pil_pages:
+            im.close()
     return {
         "outputs": [{"data": out.getvalue(), "filename": "images_combined.pdf", "mime_type": "application/pdf"}],
-        "metadata": {"page_count": len(pil_pages)},
+        "metadata": {"page_count": page_count},
         "engine_used": "pillow",
     }
 
 
 def pdf_to_images(inputs: list[Path], params: dict[str, Any], progress: ProgressCb, fmt: str = "jpg") -> dict[str, Any]:
-    dpi = max(72, min(300, int(params.get("dpi", 150))))
+    try:
+        dpi = max(72, min(300, int(params.get("dpi", 150))))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("DPI must be an integer.") from exc
     doc = open_fitz_doc(inputs[0])
     outputs: list[dict[str, Any]] = []
     mime = "image/png" if fmt == "png" else "image/jpeg"
@@ -346,10 +401,10 @@ def html_to_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressCb
         raise ValidationError("Upload an HTML file or provide HTML content.")
 
     progress(35, "Sanitizing HTML and rendering PDF")
-    cleaned = nh3.clean(raw_html)
+    cleaned = nh3.clean(_clean_xml(raw_html), url_schemes={"http", "https", "mailto"})
     wrapped = f"<html><body>{cleaned}</body></html>" if "<html" not in cleaned.lower() else cleaned
     out = io.BytesIO()
-    status = pisa.CreatePDF(wrapped, dest=out)
+    status = pisa.CreatePDF(wrapped, dest=out, link_callback=_deny_external_link)
     if status.err:
         raise ValidationError("Failed to render HTML to PDF.")
     return {
@@ -363,6 +418,7 @@ def text_to_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressCb
     text = str(params.get("text_content", ""))
     if not text and inputs:
         text = inputs[0].read_text(encoding="utf-8", errors="replace")
+    text = _clean_xml(text)
     if not text.strip():
         raise ValidationError("Provide text or upload a non-empty .txt file.")
 
@@ -375,7 +431,7 @@ def text_to_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressCb
         if not line.strip():
             story.append(Spacer(1, 8))
             continue
-        safe = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        safe = _esc_pdf_text(line)
         story.append(Paragraph(safe, styles["BodyText"]))
     pdf_doc.build(story)
     return {
@@ -429,25 +485,40 @@ def annotate_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressC
                     page.add_underline_annot(rect)
                     applied += 1
             for item in annotations:
-                if int(item.get("page", 1)) != idx + 1:
+                if not isinstance(item, dict):
+                    raise ValidationError("Annotation item must be an object.")
+                try:
+                    item_page = int(item.get("page", 1))
+                except (TypeError, ValueError) as exc:
+                    raise ValidationError("Annotation page must be a valid integer.") from exc
+                if item_page != idx + 1:
                     continue
-                kind = item.get("type", "text")
-                if kind == "text":
-                    pt = fitz.Point(float(item.get("x", 72)), float(item.get("y", 72)))
-                    page.insert_text(pt, str(item.get("text", "Note")), fontsize=float(item.get("size", 13)), color=(0.2, 0.25, 0.8))
-                    applied += 1
-                elif kind == "rect":
-                    r = fitz.Rect(float(item["x0"]), float(item["y0"]), float(item["x1"]), float(item["y1"]))
-                    page.draw_rect(r, color=(0.2, 0.35, 0.9), width=1.8)
-                    applied += 1
-                elif kind == "circle":
-                    r = fitz.Rect(float(item["x0"]), float(item["y0"]), float(item["x1"]), float(item["y1"]))
-                    page.draw_oval(r, color=(0.85, 0.2, 0.35), width=1.8)
-                    applied += 1
-                elif kind == "highlight":
-                    r = fitz.Rect(float(item["x0"]), float(item["y0"]), float(item["x1"]), float(item["y1"]))
-                    page.add_highlight_annot(r)
-                    applied += 1
+                kind = str(item.get("type", "text"))
+                try:
+                    if kind == "text":
+                        pt = fitz.Point(float(item.get("x", 72)), float(item.get("y", 72)))
+                        page.insert_text(
+                            pt,
+                            _clean_xml(str(item.get("text", "Note"))),
+                            fontsize=max(6.0, min(96.0, float(item.get("size", 13)))),
+                            color=(0.2, 0.25, 0.8),
+                        )
+                        applied += 1
+                    elif kind in {"rect", "circle", "highlight"}:
+                        r = fitz.Rect(float(item["x0"]), float(item["y0"]), float(item["x1"]), float(item["y1"])).normalize()
+                        if r.width <= 0 or r.height <= 0:
+                            continue
+                        if kind == "rect":
+                            page.draw_rect(r, color=(0.2, 0.35, 0.9), width=1.8)
+                        elif kind == "circle":
+                            page.draw_oval(r, color=(0.85, 0.2, 0.35), width=1.8)
+                        else:
+                            page.add_highlight_annot(r)
+                        applied += 1
+                    else:
+                        raise ValidationError(f"Unsupported annotation type: {kind}")
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise ValidationError("Invalid annotation geometry or fields.") from exc
         data = doc.tobytes(garbage=3, deflate=True)
     finally:
         doc.close()
@@ -471,7 +542,7 @@ def ocr_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) ->
         for idx in range(total):
             progress(int(10 + (idx / total) * 85), f"Running OCR on page {idx + 1} of {total}")
             page = doc[idx]
-            pix = page.get_pixmap(dpi=200)
+            pix = page.get_pixmap(dpi=200, colorspace=fitz.csRGB, alpha=False)
             pil_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
             text, boxes, engine_name = run_ocr_on_image(pil_img, lang=lang)
             extracted_pages.append(f"--- Page {idx + 1} ---\n{text}")
@@ -482,7 +553,12 @@ def ocr_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) ->
             scale_y = page.rect.height / max(1, pix.height)
             for box in boxes:
                 pt = fitz.Point(box["x"] * scale_x, (box["y"] + box["h"]) * scale_y)
-                new_page.insert_text(pt, box["text"], fontsize=max(6, box["h"] * scale_y * 0.75), render_mode=3)
+                new_page.insert_text(
+                    pt,
+                    _clean_xml(str(box["text"])),
+                    fontsize=max(6, box["h"] * scale_y * 0.75),
+                    render_mode=3,
+                )
 
         searchable_pdf = out_doc.tobytes(garbage=3, deflate=True)
     finally:
@@ -505,12 +581,20 @@ def search_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressCb)
     use_regex = bool(params.get("regex", False))
     if not query:
         raise ValidationError("Provide a search term or regular expression.")
+    if len(query) > 200:
+        raise ValidationError("Search query cannot exceed 200 characters.")
+
+    pattern = None
+    if use_regex:
+        try:
+            pattern = re.compile(query, re.IGNORECASE)
+        except re.error as exc:
+            raise ValidationError(f"Invalid regular expression: {exc}") from exc
 
     doc = open_fitz_doc(inputs[0])
     matches: list[dict[str, Any]] = []
     try:
         total = doc.page_count
-        pattern = re.compile(query, re.IGNORECASE) if use_regex else None
         for idx in range(total):
             progress(int(15 + (idx / total) * 80), f"Searching page {idx + 1}")
             page = doc[idx]
@@ -519,6 +603,13 @@ def search_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressCb)
                 found = list(pattern.finditer(txt))
                 if found:
                     snippets = [txt[max(0, m.start() - 40) : min(len(txt), m.end() + 40)].strip() for m in found[:5]]
+                    highlighted: set[str] = set()
+                    for m in found[:50]:
+                        frag = m.group(0).strip()
+                        if frag and frag not in highlighted:
+                            highlighted.add(frag)
+                            for h in page.search_for(frag):
+                                page.add_highlight_annot(h)
                     matches.append({"page": idx + 1, "count": len(found), "snippets": snippets})
             else:
                 hits = page.search_for(query)
@@ -543,10 +634,11 @@ def compare_pdfs(inputs: list[Path], _params: dict[str, Any], progress: Progress
     if len(inputs) < 2:
         raise ValidationError("Upload two PDF files to compare.")
     doc_a = open_fitz_doc(inputs[0])
-    doc_b = open_fitz_doc(inputs[1])
+    doc_b: fitz.Document | None = None
     outputs: list[dict[str, Any]] = []
 
     try:
+        doc_b = open_fitz_doc(inputs[1])
         text_a = "\n".join(doc_a[i].get_text("text") for i in range(doc_a.page_count)).splitlines()
         text_b = "\n".join(doc_b[i].get_text("text") for i in range(doc_b.page_count)).splitlines()
         diff_lines = list(difflib.unified_diff(text_a, text_b, fromfile=inputs[0].name, tofile=inputs[1].name, lineterm=""))
@@ -585,7 +677,8 @@ def compare_pdfs(inputs: list[Path], _params: dict[str, Any], progress: Progress
         )
     finally:
         doc_a.close()
-        doc_b.close()
+        if doc_b is not None:
+            doc_b.close()
 
     return {
         "outputs": outputs,
@@ -612,6 +705,8 @@ def extract_pdf_images(inputs: list[Path], _params: dict[str, Any], progress: Pr
                     continue
                 seen_xrefs.add(xref)
                 base = doc.extract_image(xref)
+                if not base or not base.get("image"):
+                    continue
                 ext = base.get("ext", "png")
                 outputs.append(
                     {

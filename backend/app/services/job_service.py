@@ -19,11 +19,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import get_session_factory, utcnow
-from app.core.exceptions import AuthorizationError, NotFoundError, OfficeHubError, ValidationError
+from app.core.exceptions import (
+    AuthorizationError,
+    FileTooLargeError,
+    NotFoundError,
+    OfficeHubError,
+    UnsupportedFormatError,
+    ValidationError,
+)
 from app.core.logging import get_logger
 from app.models.admin import AuditLog
 from app.models.files import ProcessingHistory, ProcessingJob, ToolConfig, UploadedFile
 from app.services.storage_service import StorageService
+from app.services.tool_catalog import TOOL_BY_SLUG
 
 logger = get_logger("officehub.jobs")
 
@@ -117,6 +125,29 @@ class JobCoordinator:
                 raise AuthorizationError(f"Please sign in to access '{cfg.display_name}'.")
         return cfg
 
+    @staticmethod
+    def validate_tool_inputs(
+        tool_slug: str,
+        input_files: list[UploadedFile],
+        cfg: ToolConfig | None = None,
+    ) -> None:
+        """Enforce accepted extensions and configured max file size per tool."""
+        tool_def = TOOL_BY_SLUG.get(tool_slug)
+        allowed_exts = set(tool_def.accepted_extensions) if tool_def and tool_def.accepted_extensions else None
+        max_bytes = (cfg.max_file_size_mb * 1024 * 1024) if cfg and cfg.max_file_size_mb else None
+
+        for rec in input_files:
+            ext = Path(rec.original_filename).suffix.lower()
+            if allowed_exts is not None and ext not in allowed_exts:
+                raise UnsupportedFormatError(
+                    f"File extension '{ext or 'none'}' is not supported for '{tool_slug}'.",
+                    details={"allowed_extensions": sorted(allowed_exts)},
+                )
+            if max_bytes is not None and rec.size_bytes > max_bytes:
+                raise FileTooLargeError(
+                    f"File '{rec.original_filename}' exceeds the {cfg.max_file_size_mb} MB limit for this tool."  # type: ignore[union-attr]
+                )
+
     async def create_job(
         self,
         db: AsyncSession,
@@ -129,6 +160,9 @@ class JobCoordinator:
         guest_session_id: str | None = None,
         engine_used: str = "default",
     ) -> ProcessingJob:
+        cfg = (await db.execute(select(ToolConfig).where(ToolConfig.tool_slug == tool_slug))).scalar_one_or_none()
+        if input_files:
+            self.validate_tool_inputs(tool_slug, input_files, cfg)
         expires_at = utcnow() + timedelta(minutes=self.settings.FILE_RETENTION_MINUTES)
         job = ProcessingJob(
             user_id=user_id,
@@ -173,18 +207,23 @@ class JobCoordinator:
         job_id: str,
         processor: Callable[[list[Path], dict[str, Any], Callable[[int, str], None]], dict[str, Any]],
     ) -> None:
-        factory = get_session_factory()
-        async with factory() as db:
-            job = (await db.execute(select(ProcessingJob).where(ProcessingJob.id == uuid.UUID(job_id)))).scalar_one_or_none()
-            if not job:
-                return
-            input_files: list[UploadedFile] = []
-            for fid in job.input_file_ids:
-                rec = (await db.execute(select(UploadedFile).where(UploadedFile.id == uuid.UUID(fid)))).scalar_one_or_none()
-                if rec:
-                    input_files.append(rec)
-            await self._execute_job_with_session(db, job, input_files, processor)
-        self._active_tasks.pop(job_id, None)
+        try:
+            factory = get_session_factory()
+            async with factory() as db:
+                job = (
+                    await db.execute(select(ProcessingJob).where(ProcessingJob.id == uuid.UUID(job_id)))
+                ).scalar_one_or_none()
+                if not job:
+                    return
+                parsed_ids = [uuid.UUID(fid) for fid in job.input_file_ids]
+                input_files: list[UploadedFile] = []
+                if parsed_ids:
+                    rows = (await db.execute(select(UploadedFile).where(UploadedFile.id.in_(parsed_ids)))).scalars().all()
+                    by_id = {r.id: r for r in rows}
+                    input_files = [by_id[uid] for uid in parsed_ids if uid in by_id]
+                await self._execute_job_with_session(db, job, input_files, processor)
+        finally:
+            self._active_tasks.pop(job_id, None)
 
     async def _execute_job_with_session(
         self,
@@ -209,10 +248,17 @@ class JobCoordinator:
             if self.is_cancelled(job_id_str):
                 raise JobCancelledError("Job cancelled during execution.")
             clamped = max(0, min(99, pct))
-            asyncio.run_coroutine_threadsafe(
-                progress_hub.broadcast(job_id_str, {"job_id": job_id_str, "status": "processing", "progress": clamped, "stage_message": msg}),
-                loop,
-            )
+            try:
+                if not loop.is_closed():
+                    asyncio.run_coroutine_threadsafe(
+                        progress_hub.broadcast(
+                            job_id_str,
+                            {"job_id": job_id_str, "status": "processing", "progress": clamped, "stage_message": msg},
+                        ),
+                        loop,
+                    )
+            except Exception:
+                pass
 
         try:
             result = await asyncio.wait_for(
@@ -290,11 +336,17 @@ class JobCoordinator:
                     "result_metadata": job.result_metadata,
                 },
             )
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, JobCancelledError):
+            await db.rollback()
             job.status = "cancelled"
             job.stage_message = "Cancelled"
             await db.commit()
+            await progress_hub.broadcast(
+                job_id_str,
+                {"job_id": job_id_str, "status": "cancelled", "progress": job.progress, "stage_message": "Cancelled"},
+            )
         except TimeoutError:
+            await db.rollback()
             job.status = "failed"
             job.error_code = "PROCESSING_TIMEOUT"
             job.error_message = f"Processing exceeded timeout of {self.settings.PROCESSING_TIMEOUT_SECONDS}s."
@@ -302,17 +354,19 @@ class JobCoordinator:
             await db.commit()
             await progress_hub.broadcast(job_id_str, {"job_id": job_id_str, "status": "failed", "error_code": job.error_code, "error_message": job.error_message})
         except OfficeHubError as exc:
+            await db.rollback()
             job.status = "failed"
             job.error_code = exc.code
             job.error_message = exc.message
             job.stage_message = "Failed"
             await db.commit()
             await progress_hub.broadcast(job_id_str, {"job_id": job_id_str, "status": "failed", "error_code": exc.code, "error_message": exc.message})
-        except Exception as exc:
+        except Exception:
+            await db.rollback()
             logger.exception("Processing job failed unexpectedly", extra={"extra_data": {"job_id": job_id_str, "tool_slug": job.tool_slug}})
             job.status = "failed"
             job.error_code = "PROCESSING_FAILED"
-            job.error_message = str(exc)[:400] or "Processing failed."
+            job.error_message = "Processing failed due to an unexpected error."
             job.stage_message = "Failed"
             await db.commit()
             await progress_hub.broadcast(job_id_str, {"job_id": job_id_str, "status": "failed", "error_code": job.error_code, "error_message": job.error_message})
@@ -334,8 +388,10 @@ class JobCoordinator:
             if user_id != job.user_id:
                 raise AuthorizationError("You do not have permission to view this job.")
         elif job.guest_session_id is not None:
-            if guest_session_id != job.guest_session_id and user_id is None:
+            if guest_session_id != job.guest_session_id:
                 raise AuthorizationError("Guest session mismatch for this job.")
+        else:
+            raise AuthorizationError("You do not have permission to view this job.")
         return job
 
     async def bundle_outputs_as_zip(
@@ -348,24 +404,31 @@ class JobCoordinator:
     ) -> bytes:
         if not job.output_file_ids:
             raise ValidationError("This job has no downloadable output files.")
-        buf = io.BytesIO()
-        seen_names: set[str] = set()
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for fid_str in job.output_file_ids:
-                file_rec = await self.storage.get_owned_file(
-                    db,
-                    uuid.UUID(fid_str),
-                    user_id=user_id,
-                    guest_session_id=guest_session_id,
-                )
-                name = file_rec.original_filename
-                if name in seen_names:
-                    stem = Path(name).stem
-                    ext = Path(name).suffix
-                    idx = 2
-                    while f"{stem}_{idx}{ext}" in seen_names:
-                        idx += 1
-                    name = f"{stem}_{idx}{ext}"
-                seen_names.add(name)
-                zf.write(self.storage.resolve_path(file_rec.stored_path), arcname=name)
-        return buf.getvalue()
+        resolved_items: list[tuple[Path, str]] = []
+        for fid_str in job.output_file_ids:
+            file_rec = await self.storage.get_owned_file(
+                db,
+                uuid.UUID(fid_str),
+                user_id=user_id,
+                guest_session_id=guest_session_id,
+            )
+            resolved_items.append((self.storage.resolve_path(file_rec.stored_path), file_rec.original_filename))
+
+        def _build_zip() -> bytes:
+            buf = io.BytesIO()
+            seen_names: set[str] = set()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for abs_path, orig_name in resolved_items:
+                    name = orig_name
+                    if name in seen_names:
+                        stem = Path(name).stem
+                        ext = Path(name).suffix
+                        idx = 2
+                        while f"{stem}_{idx}{ext}" in seen_names:
+                            idx += 1
+                        name = f"{stem}_{idx}{ext}"
+                    seen_names.add(name)
+                    zf.write(abs_path, arcname=name)
+            return buf.getvalue()
+
+        return await asyncio.to_thread(_build_zip)

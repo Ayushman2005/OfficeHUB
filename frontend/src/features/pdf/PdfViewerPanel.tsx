@@ -6,6 +6,13 @@ import { Button } from '@/components/ui/Button';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerSrc;
 
+async function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
+  if (typeof file.arrayBuffer === 'function') {
+    return file.arrayBuffer();
+  }
+  return new Response(file).arrayBuffer();
+}
+
 export function BrowserPdfViewer({ file }: { file: File }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
@@ -16,11 +23,17 @@ export function BrowserPdfViewer({ file }: { file: File }) {
 
   useEffect(() => {
     let active = true;
+    let loadedDoc: pdfjsLib.PDFDocumentProxy | null = null;
     setError(null);
-    file.arrayBuffer().then(async (buf) => {
+    readFileAsArrayBuffer(file).then(async (buf) => {
+      if (!active) return;
       try {
         const doc = await pdfjsLib.getDocument({ data: buf }).promise;
-        if (!active) return;
+        if (!active) {
+          await doc.destroy();
+          return;
+        }
+        loadedDoc = doc;
         setPdfDoc(doc);
         setNumPages(doc.numPages);
         setPageNum(1);
@@ -30,12 +43,16 @@ export function BrowserPdfViewer({ file }: { file: File }) {
     });
     return () => {
       active = false;
+      if (loadedDoc) {
+        void loadedDoc.destroy();
+      }
     };
   }, [file]);
 
   useEffect(() => {
     if (!pdfDoc || !canvasRef.current) return;
     let cancelled = false;
+    let renderTask: pdfjsLib.RenderTask | null = null;
     pdfDoc.getPage(pageNum).then((page) => {
       if (cancelled || !canvasRef.current) return;
       const viewport = page.getViewport({ scale });
@@ -44,11 +61,15 @@ export function BrowserPdfViewer({ file }: { file: File }) {
       canvas.height = viewport.height;
       const ctx = canvas.getContext('2d');
       if (ctx) {
-        page.render({ canvasContext: ctx, viewport });
+        renderTask = page.render({ canvasContext: ctx, viewport });
+        renderTask.promise.catch(() => {
+          // ignore cancelled render errors
+        });
       }
     });
     return () => {
       cancelled = true;
+      renderTask?.cancel();
     };
   }, [pdfDoc, pageNum, scale]);
 
@@ -104,11 +125,18 @@ export function SignaturePad({ onChange }: { onChange: (dataUrl: string) => void
   const drawing = useRef(false);
 
   const getPos = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    const canvas = e.currentTarget;
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = rect.width ? canvas.width / rect.width : 1;
+    const scaleY = rect.height ? canvas.height / rect.height : 1;
+    return {
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY,
+    };
   };
 
   const handleDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
     drawing.current = true;
     const ctx = canvasRef.current?.getContext('2d');
     if (!ctx) return;
@@ -181,12 +209,15 @@ export function PageReorderGrid({
 
   useEffect(() => {
     let active = true;
-    file.arrayBuffer().then(async (buf) => {
+    readFileAsArrayBuffer(file).then(async (buf) => {
+      if (!active) return;
+      let doc: pdfjsLib.PDFDocumentProxy | null = null;
       try {
-        const doc = await pdfjsLib.getDocument({ data: buf }).promise;
+        doc = await pdfjsLib.getDocument({ data: buf }).promise;
         const count = Math.min(doc.numPages, 32);
         const imgs: string[] = [];
         for (let i = 1; i <= count; i++) {
+          if (!active) break;
           const page = await doc.getPage(i);
           const vp = page.getViewport({ scale: 0.35 });
           const canvas = document.createElement('canvas');
@@ -204,6 +235,8 @@ export function PageReorderGrid({
         }
       } catch {
         // ignore thumbnail preview failures
+      } finally {
+        if (doc) void doc.destroy();
       }
     });
     return () => {
@@ -214,7 +247,7 @@ export function PageReorderGrid({
   if (!order.length) return null;
 
   const moveItem = (from: number, to: number) => {
-    if (from === to) return;
+    if (from === to || to < 0 || to >= order.length) return;
     const copy = [...order];
     const [moved] = copy.splice(from, 1);
     copy.splice(to, 0, moved);
@@ -224,7 +257,7 @@ export function PageReorderGrid({
   return (
     <div className="space-y-2">
       <div className="text-xs font-medium text-zinc-500">
-        Drag and drop pages to reorder ({order.length} pages)
+        Drag and drop or use arrows to reorder pages ({order.length} pages)
       </div>
       <div className="grid grid-cols-3 gap-3 sm:grid-cols-5 md:grid-cols-6">
         {order.map((pageNum, idx) => (
@@ -244,7 +277,27 @@ export function PageReorderGrid({
             ) : (
               <div className="flex h-24 items-center justify-center text-xs text-zinc-400">Page {pageNum}</div>
             )}
-            <div className="mt-1 text-[11px] font-semibold">Page {pageNum}</div>
+            <div className="mt-1 flex items-center justify-between gap-1 text-[11px] font-semibold">
+              <button
+                type="button"
+                disabled={idx === 0}
+                onClick={() => moveItem(idx, idx - 1)}
+                className="rounded px-1.5 py-0.5 text-zinc-500 hover:bg-zinc-100 disabled:opacity-30 dark:hover:bg-zinc-900"
+                aria-label={`Move page ${pageNum} earlier`}
+              >
+                ←
+              </button>
+              <span>P{pageNum}</span>
+              <button
+                type="button"
+                disabled={idx === order.length - 1}
+                onClick={() => moveItem(idx, idx + 1)}
+                className="rounded px-1.5 py-0.5 text-zinc-500 hover:bg-zinc-100 disabled:opacity-30 dark:hover:bg-zinc-900"
+                aria-label={`Move page ${pageNum} later`}
+              >
+                →
+              </button>
+            </div>
           </div>
         ))}
       </div>

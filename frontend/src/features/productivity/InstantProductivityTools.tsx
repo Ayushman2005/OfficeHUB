@@ -183,7 +183,8 @@ export function PomodoroPanel() {
             max={90}
             value={durations.focus}
             onChange={(e) => {
-              const v = Math.max(1, Number(e.target.value));
+              const parsed = Number.parseInt(e.target.value, 10);
+              const v = Number.isFinite(parsed) ? Math.max(1, Math.min(180, parsed)) : 1;
               setDurations((d) => ({ ...d, focus: v }));
               if (mode === 'focus' && !running) setSecondsLeft(v * 60);
             }}
@@ -213,9 +214,19 @@ export function CalculatorsPanel() {
   const [rate, setRate] = useState(7.5);
   const [months, setMonths] = useState(36);
   const emiStats = useMemo(() => {
+    if (
+      !Number.isFinite(principal) ||
+      !Number.isFinite(rate) ||
+      !Number.isFinite(months) ||
+      principal <= 0 ||
+      months <= 0 ||
+      rate < 0
+    ) {
+      return { emi: 0, total: 0, interest: 0 };
+    }
     const r = rate / 12 / 100;
     if (r === 0) {
-      const emi = principal / Math.max(1, months);
+      const emi = principal / months;
       return { emi, total: principal, interest: 0 };
     }
     const factor = Math.pow(1 + r, months);
@@ -234,15 +245,18 @@ export function CalculatorsPanel() {
   const [date2, setDate2] = useState('2026-12-31');
 
   const ageInfo = useMemo(() => {
-    const birth = new Date(dob);
-    const today = new Date();
+    const birth = new Date(`${dob}T00:00:00`);
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     if (Number.isNaN(birth.getTime())) return 'Select a valid birth date';
+    if (birth > today) return 'Birth date cannot be in the future';
     let years = today.getFullYear() - birth.getFullYear();
     let m = today.getMonth() - birth.getMonth();
     let d = today.getDate() - birth.getDate();
     if (d < 0) {
       m--;
-      d += 30;
+      const daysInPrevMonth = new Date(today.getFullYear(), today.getMonth(), 0).getDate();
+      d += daysInPrevMonth;
     }
     if (m < 0) {
       years--;
@@ -538,7 +552,11 @@ export function DevUtilitiesPanel() {
     try {
       if (encode) {
         const bytes = new TextEncoder().encode(rawInput);
-        setCodecOutput(btoa(String.fromCharCode(...bytes)));
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        }
+        setCodecOutput(btoa(binary));
       } else {
         const bin = atob(rawInput.trim());
         const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
@@ -546,6 +564,14 @@ export function DevUtilitiesPanel() {
       }
     } catch {
       setCodecOutput('Invalid Base64 input');
+    }
+  };
+
+  const runUrlDecode = () => {
+    try {
+      setCodecOutput(decodeURIComponent(rawInput));
+    } catch {
+      setCodecOutput('Invalid URL-encoded input');
     }
   };
 
@@ -624,7 +650,7 @@ export function DevUtilitiesPanel() {
             {tab === 'url' && (
               <>
                 <Button size="sm" onClick={() => setCodecOutput(encodeURIComponent(rawInput))}>URL Encode</Button>
-                <Button size="sm" variant="secondary" onClick={() => setCodecOutput(decodeURIComponent(rawInput))}>URL Decode</Button>
+                <Button size="sm" variant="secondary" onClick={runUrlDecode}>URL Decode</Button>
               </>
             )}
             {tab === 'base64' && (

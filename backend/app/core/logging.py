@@ -16,6 +16,12 @@ SENSITIVE_KEYS = {
     "token",
     "access_token",
     "refresh_token",
+    "verify_token",
+    "reset_token",
+    "share_token",
+    "id_token",
+    "verification_token_preview",
+    "reset_token_preview",
     "secret",
     "api_key",
     "authorization",
@@ -37,6 +43,8 @@ def sanitize_log_value(key: str, value: object) -> object:
         return _BEARER_RE.sub("Bearer [REDACTED]", value)[:500]
     if isinstance(value, dict):
         return {str(k): sanitize_log_value(str(k), v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_log_value(key, item) for item in value]
     return value
 
 

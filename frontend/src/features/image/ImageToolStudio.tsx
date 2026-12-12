@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ToolWorkspace } from '@/components/ToolWorkspace';
 import { useJobRunner } from '@/hooks/useJobRunner';
+import { useProtectedObjectUrl } from '@/utils/download';
 import type { ToolDefinition } from '@/types';
 import { BeforeAfterSlider } from './BeforeAfterSlider';
 
@@ -59,16 +60,25 @@ export function ImageToolStudio({ tool }: { tool: ToolDefinition }) {
   const setField = (k: string, v: unknown) => setParams((prev) => ({ ...prev, [k]: v }));
   const noFileNeeded = tool.slug === 'qr-generator' || tool.slug === 'barcode-generator';
 
-  const originalPreviewUrl = useMemo(() => {
-    if (!files[0] || !files[0].type.startsWith('image/')) return null;
-    return URL.createObjectURL(files[0]);
-  }, [files]);
+  const [originalPreviewUrl, setOriginalPreviewUrl] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!files[0] || !files[0].type.startsWith('image/')) {
+      setOriginalPreviewUrl(null);
+      return;
+    }
+    const created = URL.createObjectURL(files[0]);
+    setOriginalPreviewUrl(created);
     return () => {
-      if (originalPreviewUrl) URL.revokeObjectURL(originalPreviewUrl);
+      URL.revokeObjectURL(created);
     };
-  }, [originalPreviewUrl]);
+  }, [files]);
+
+  const outFile = runner.job?.output_files?.[0];
+  const isImageOutput = outFile?.mime_type?.startsWith('image/');
+  const processedPreviewUrl = useProtectedObjectUrl(
+    isImageOutput && outFile ? runner.getDownloadUrl(outFile.id, true) : null,
+  );
 
   const handleExecute = () => {
     const cleanedParams = { ...params };
@@ -511,23 +521,21 @@ export function ImageToolStudio({ tool }: { tool: ToolDefinition }) {
   };
 
   const renderResultExtras = () => {
-    const outFile = runner.job?.output_files?.[0];
     const meta = runner.job?.result_metadata;
-    const isImageOutput = outFile?.mime_type?.startsWith('image/');
 
     return (
       <div className="space-y-4">
-        {originalPreviewUrl && isImageOutput && outFile && (
+        {originalPreviewUrl && isImageOutput && outFile && processedPreviewUrl && (
           <BeforeAfterSlider
             beforeUrl={originalPreviewUrl}
-            afterUrl={runner.getDownloadUrl(outFile.id, true)}
+            afterUrl={processedPreviewUrl}
           />
         )}
 
-        {!originalPreviewUrl && isImageOutput && outFile && (
+        {!originalPreviewUrl && isImageOutput && outFile && processedPreviewUrl && (
           <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-muted)] p-4 text-center">
             <img
-              src={runner.getDownloadUrl(outFile.id, true)}
+              src={processedPreviewUrl}
               alt={outFile.original_filename}
               className="mx-auto max-h-64 rounded-xl shadow"
             />

@@ -6,22 +6,27 @@ import uuid
 from urllib.parse import urlencode
 
 import httpx
-from fastapi import APIRouter, Cookie, Depends, Query, Request, Response
+from fastapi import APIRouter, Cookie, Depends, Header, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import Actor, get_optional_actor, require_user
+from app.api.deps import Actor, _extract_bearer_token, get_optional_actor, require_user
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.exceptions import AuthenticationError, ValidationError
 from app.core.rate_limit import limiter
 from app.core.security import (
+    ACCESS_COOKIE_NAME,
     GUEST_COOKIE_NAME,
     REFRESH_COOKIE_NAME,
     clear_auth_cookies,
+    decode_access_token,
+    decode_refresh_token,
     generate_opaque_token,
     set_auth_cookies,
+    sign_guest_session_id,
+    verify_guest_session_token,
 )
 from app.models.user import User, UserPreferences, UserSession
 from app.schemas.auth import (
@@ -142,22 +147,32 @@ async def refresh_session(
 @router.post("/logout")
 async def logout(
     response: Response,
+    authorization: str | None = Header(default=None),
+    access_cookie: str | None = Cookie(default=None, alias=ACCESS_COOKIE_NAME),
     refresh_cookie: str | None = Cookie(default=None, alias=REFRESH_COOKIE_NAME),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, str]:
+    sid: uuid.UUID | None = None
     if refresh_cookie:
         try:
-            from app.core.security import decode_refresh_token
-
             payload = decode_refresh_token(refresh_cookie, settings)
             sid = uuid.UUID(str(payload["sid"]))
-            sess = (await db.execute(select(UserSession).where(UserSession.id == sid))).scalar_one_or_none()
-            if sess:
-                sess.revoked = True
-                await db.commit()
         except Exception:
-            pass
+            sid = None
+    if sid is None:
+        raw_access = _extract_bearer_token(authorization) or access_cookie
+        if raw_access:
+            try:
+                payload = decode_access_token(raw_access, settings)
+                sid = uuid.UUID(str(payload["sid"]))
+            except Exception:
+                sid = None
+    if sid is not None:
+        sess = (await db.execute(select(UserSession).where(UserSession.id == sid))).scalar_one_or_none()
+        if sess:
+            sess.revoked = True
+            await db.commit()
     clear_auth_cookies(response)
     return {"status": "logged_out"}
 
@@ -169,17 +184,21 @@ async def init_guest_session(
     guest_cookie: str | None = Cookie(default=None, alias=GUEST_COOKIE_NAME),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, str]:
-    guest_id = guest_cookie or request.headers.get("X-Guest-Session") or f"gst_{generate_opaque_token(16)}"
+    raw_token = request.headers.get("X-Guest-Session") or guest_cookie
+    if verify_guest_session_token(raw_token, settings):
+        signed_token = raw_token  # type: ignore[assignment]
+    else:
+        signed_token = sign_guest_session_id(settings=settings)
     response.set_cookie(
         key=GUEST_COOKIE_NAME,
-        value=guest_id,
+        value=signed_token,
         httponly=True,
         secure=settings.COOKIE_SECURE,
         samesite=settings.COOKIE_SAMESITE,
         max_age=86400,
         path="/",
     )
-    return {"guest_session_id": guest_id}
+    return {"guest_session_id": signed_token}
 
 
 @router.get("/me")
@@ -193,7 +212,9 @@ async def get_me(
 
 
 @router.post("/verify-email")
+@limiter.limit("10/minute")
 async def verify_email(
+    request: Request,
     payload: EmailTokenRequest,
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -218,7 +239,9 @@ async def forgot_password(
 
 
 @router.post("/reset-password")
+@limiter.limit("10/minute")
 async def reset_password(
+    request: Request,
     payload: ResetPasswordRequest,
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -279,9 +302,19 @@ async def delete_account(
 
 
 @router.get("/google/login")
-async def google_login(settings: Settings = Depends(get_settings)) -> dict[str, str]:
+async def google_login(response: Response, settings: Settings = Depends(get_settings)) -> dict[str, str]:
     if not settings.google_oauth_enabled:
         raise ValidationError("Google OAuth is not configured on this server.")
+    state = generate_opaque_token(24)
+    response.set_cookie(
+        key="officehub_oauth_state",
+        value=state,
+        httponly=True,
+        secure=settings.COOKIE_SECURE,
+        samesite="lax",
+        max_age=600,
+        path="/api/v1/auth/google",
+    )
     params = urlencode(
         {
             "client_id": settings.GOOGLE_CLIENT_ID,
@@ -290,6 +323,7 @@ async def google_login(settings: Settings = Depends(get_settings)) -> dict[str, 
             "scope": "openid email profile",
             "access_type": "offline",
             "prompt": "select_account",
+            "state": state,
         }
     )
     return {"authorization_url": f"https://accounts.google.com/o/oauth2/v2/auth?{params}"}
@@ -299,41 +333,57 @@ async def google_login(settings: Settings = Depends(get_settings)) -> dict[str, 
 async def google_callback(
     request: Request,
     code: str = Query(...),
+    state: str = Query(...),
+    oauth_state: str | None = Cookie(default=None, alias="officehub_oauth_state"),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> RedirectResponse:
     if not settings.google_oauth_enabled:
         raise ValidationError("Google OAuth is not configured on this server.")
-    async with httpx.AsyncClient(timeout=15) as client:
-        token_resp = await client.post(
-            "https://oauth2.googleapis.com/token",
-            data={
-                "code": code,
-                "client_id": settings.GOOGLE_CLIENT_ID,
-                "client_secret": settings.GOOGLE_CLIENT_SECRET,
-                "redirect_uri": settings.GOOGLE_REDIRECT_URI,
-                "grant_type": "authorization_code",
-            },
-        )
-        token_resp.raise_for_status()
-        tokens = token_resp.json()
-        userinfo_resp = await client.get(
-            "https://openidconnect.googleapis.com/v1/userinfo",
-            headers={"Authorization": f"Bearer {tokens['access_token']}"},
-        )
-        userinfo_resp.raise_for_status()
-        profile = userinfo_resp.json()
+    if not oauth_state or oauth_state != state:
+        raise AuthenticationError("Invalid or expired OAuth state parameter.")
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            token_resp = await client.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "code": code,
+                    "client_id": settings.GOOGLE_CLIENT_ID,
+                    "client_secret": settings.GOOGLE_CLIENT_SECRET,
+                    "redirect_uri": settings.GOOGLE_REDIRECT_URI,
+                    "grant_type": "authorization_code",
+                },
+            )
+            token_resp.raise_for_status()
+            tokens = token_resp.json()
+            access_tok = tokens.get("access_token")
+            if not access_tok:
+                raise AuthenticationError("Google OAuth token exchange did not return an access token.")
+            userinfo_resp = await client.get(
+                "https://openidconnect.googleapis.com/v1/userinfo",
+                headers={"Authorization": f"Bearer {access_tok}"},
+            )
+            userinfo_resp.raise_for_status()
+            profile = userinfo_resp.json()
+    except httpx.HTTPError as exc:
+        raise AuthenticationError("Failed to authenticate with Google OAuth provider.") from exc
+
+    email = str(profile.get("email") or "").strip().lower()
+    sub = str(profile.get("sub") or "").strip()
+    if not email or not sub or not profile.get("email_verified"):
+        raise AuthenticationError("Google account must provide a verified email address.")
 
     _user, access, refresh, _is_new = await AuthService(settings).login_or_create_oauth_user(
         db,
-        email=profile["email"],
+        email=email,
         full_name=profile.get("name", ""),
-        oauth_sub=profile["sub"],
+        oauth_sub=sub,
         avatar_url=profile.get("picture"),
         user_agent=request.headers.get("user-agent", "unknown"),
         ip_address=_client_ip(request),
     )
     redirect = RedirectResponse(url=f"{settings.FRONTEND_URL}/dashboard", status_code=302)
+    redirect.delete_cookie("officehub_oauth_state", path="/api/v1/auth/google")
     set_auth_cookies(redirect, access_token=access, refresh_token=refresh, settings=settings)
     return redirect
 

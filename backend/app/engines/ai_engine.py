@@ -14,7 +14,7 @@ import numpy as np
 import pymupdf
 
 from app.core.config import Settings, get_settings
-from app.core.exceptions import OfficeHubError, ValidationError
+from app.core.exceptions import CorruptedFileError, OfficeHubError, ValidationError
 from app.engines.spreadsheet_engine import inspect_spreadsheet
 
 
@@ -97,7 +97,7 @@ class GeminiProvider(LLMProvider):
         )
         usage = getattr(resp, "usage_metadata", None)
         return LLMResult(
-            text=(resp.text or "").strip(),
+            text=(getattr(resp, "text", None) or "").strip(),
             model=self.model,
             prompt_tokens=int(getattr(usage, "prompt_token_count", 0) or 0),
             completion_tokens=int(getattr(usage, "candidates_token_count", 0) or 0),
@@ -114,17 +114,18 @@ class GroqProvider(LLMProvider):
     async def generate(self, *, system_prompt: str, messages: list[dict[str, str]], temperature: float = 0.3) -> LLMResult:
         from groq import AsyncGroq
 
-        client = AsyncGroq(api_key=self.api_key)
-        full_msgs = [{"role": "system", "content": system_prompt}, *messages]
-        resp = await client.chat.completions.create(model=self.model, messages=full_msgs, temperature=temperature)
-        choice = resp.choices[0].message.content or ""
-        usage = getattr(resp, "usage", None)
-        return LLMResult(
-            text=choice.strip(),
-            model=self.model,
-            prompt_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
-            completion_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
-        )
+        async with AsyncGroq(api_key=self.api_key, timeout=60.0) as client:
+            full_msgs = [{"role": "system", "content": system_prompt}, *messages]
+            resp = await client.chat.completions.create(model=self.model, messages=full_msgs, temperature=temperature)
+            choices = getattr(resp, "choices", None) or []
+            choice = (choices[0].message.content or "") if choices else ""
+            usage = getattr(resp, "usage", None)
+            return LLMResult(
+                text=choice.strip(),
+                model=self.model,
+                prompt_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
+                completion_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
+            )
 
 
 class OpenAIProvider(LLMProvider):
@@ -138,17 +139,18 @@ class OpenAIProvider(LLMProvider):
     async def generate(self, *, system_prompt: str, messages: list[dict[str, str]], temperature: float = 0.3) -> LLMResult:
         from openai import AsyncOpenAI
 
-        client = AsyncOpenAI(api_key=self.api_key, base_url=self.base_url or None)
-        full_msgs = [{"role": "system", "content": system_prompt}, *messages]
-        resp = await client.chat.completions.create(model=self.model, messages=full_msgs, temperature=temperature)
-        choice = resp.choices[0].message.content or ""
-        usage = getattr(resp, "usage", None)
-        return LLMResult(
-            text=choice.strip(),
-            model=self.model,
-            prompt_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
-            completion_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
-        )
+        async with AsyncOpenAI(api_key=self.api_key, base_url=self.base_url or None, timeout=60.0) as client:
+            full_msgs = [{"role": "system", "content": system_prompt}, *messages]
+            resp = await client.chat.completions.create(model=self.model, messages=full_msgs, temperature=temperature)
+            choices = getattr(resp, "choices", None) or []
+            choice = (choices[0].message.content or "") if choices else ""
+            usage = getattr(resp, "usage", None)
+            return LLMResult(
+                text=choice.strip(),
+                model=self.model,
+                prompt_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
+                completion_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
+            )
 
 
 def resolve_ai_provider(provider_name: str | None = None, settings: Settings | None = None) -> LLMProvider:
@@ -179,11 +181,17 @@ def resolve_ai_provider(provider_name: str | None = None, settings: Settings | N
     )
 
 
+_AI_TEXT_EXTENSIONS = {".txt", ".md", ".markdown", ".csv", ".tsv", ".log", ".yaml", ".yml", ".html", ".htm"}
+
+
 def extract_document_pages(path: Path) -> list[tuple[int, str]]:
     """Extract (page_number, text) pairs from PDF, DOCX, TXT, MD, or tabular files."""
     ext = path.suffix.lower()
     if ext == ".pdf":
-        doc = pymupdf.open(str(path))
+        try:
+            doc = pymupdf.open(str(path), filetype="pdf")
+        except Exception as exc:
+            raise CorruptedFileError("The PDF file appears corrupted or invalid.") from exc
         try:
             if doc.needs_pass:
                 raise ValidationError("Unlock encrypted PDF before sending to AI Assistant.")
@@ -192,12 +200,20 @@ def extract_document_pages(path: Path) -> list[tuple[int, str]]:
             doc.close()
 
     if ext == ".docx":
-        wdoc = docx.Document(str(path))
-        paragraphs = [p.text.strip() for p in wdoc.paragraphs if p.text.strip()]
+        try:
+            wdoc = docx.Document(str(path))
+        except Exception as exc:
+            raise CorruptedFileError("The DOCX document appears corrupted or invalid.") from exc
+        lines = [p.text.strip() for p in wdoc.paragraphs if p.text.strip()]
+        for table in wdoc.tables:
+            for row in table.rows:
+                cells = [c.text.strip() for c in row.cells if c.text.strip()]
+                if cells:
+                    lines.append(" | ".join(cells))
         pages: list[tuple[int, str]] = []
         step = 15
-        for i in range(0, max(1, len(paragraphs)), step):
-            pages.append((i // step + 1, "\n".join(paragraphs[i : i + step])))
+        for i in range(0, max(1, len(lines)), step):
+            pages.append((i // step + 1, "\n".join(lines[i : i + step])))
         return pages
 
     if ext in {".xlsx", ".xls", ".csv", ".json"}:
@@ -209,6 +225,9 @@ def extract_document_pages(path: Path) -> list[tuple[int, str]]:
             f"Sample Rows: {summary['preview_rows'][:25]}"
         )
         return [(1, text)]
+
+    if ext not in _AI_TEXT_EXTENSIONS:
+        raise ValidationError(f"File format '{ext or 'none'}' does not contain extractable text for AI indexing.")
 
     text = path.read_text(encoding="utf-8", errors="replace")
     return [(1, text)]
@@ -223,6 +242,7 @@ def semantic_chunk_pages(
     """Split extracted pages along paragraph/sentence boundaries while keeping source page numbers."""
     chunks: list[dict[str, Any]] = []
     chunk_idx = 0
+    step = max(1, chunk_size - min(overlap, chunk_size - 1))
     for page_num, text in pages:
         clean = re.sub(r"\n{3,}", "\n\n", text).strip()
         if not clean:
@@ -233,19 +253,26 @@ def semantic_chunk_pages(
             sent = sent.strip()
             if not sent:
                 continue
-            if len(current) + len(sent) + 1 <= chunk_size:
-                current = f"{current} {sent}".strip()
-            else:
+            if len(sent) > chunk_size:
                 if current:
                     chunks.append({"page_number": page_num, "chunk_index": chunk_idx, "content": current})
                     chunk_idx += 1
-                    tail = current[-overlap:] if overlap and len(current) > overlap else ""
-                    current = f"{tail} {sent}".strip()
-                else:
-                    for off in range(0, len(sent), chunk_size - overlap):
-                        chunks.append({"page_number": page_num, "chunk_index": chunk_idx, "content": sent[off : off + chunk_size]})
-                        chunk_idx += 1
                     current = ""
+                for off in range(0, len(sent), step):
+                    chunks.append({"page_number": page_num, "chunk_index": chunk_idx, "content": sent[off : off + chunk_size]})
+                    chunk_idx += 1
+                continue
+            if len(current) + len(sent) + 1 <= chunk_size:
+                current = f"{current} {sent}".strip()
+            else:
+                chunks.append({"page_number": page_num, "chunk_index": chunk_idx, "content": current})
+                chunk_idx += 1
+                tail = current[-overlap:] if overlap and len(current) > overlap else ""
+                candidate = f"{tail} {sent}".strip()
+                if len(candidate) <= chunk_size:
+                    current = candidate
+                else:
+                    current = sent
         if current:
             chunks.append({"page_number": page_num, "chunk_index": chunk_idx, "content": current})
             chunk_idx += 1

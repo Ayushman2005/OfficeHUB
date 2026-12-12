@@ -102,15 +102,23 @@ export function AIAssistantPage() {
   }
 
   const grantConsent = async () => {
-    await api.post('/ai/consent', { granted: true });
-    qc.invalidateQueries({ queryKey: ['ai', 'status'] });
-    toast.success('AI document consent saved.');
+    try {
+      await api.post('/ai/consent', { granted: true });
+      qc.invalidateQueries({ queryKey: ['ai', 'status'] });
+      toast.success('AI document consent saved.');
+    } catch (err) {
+      toast.error(extractApiError(err));
+    }
   };
 
   const revokeConsent = async () => {
-    await api.post('/ai/consent', { granted: false });
-    qc.invalidateQueries({ queryKey: ['ai', 'status'] });
-    toast.success('AI consent revoked.');
+    try {
+      await api.post('/ai/consent', { granted: false });
+      qc.invalidateQueries({ queryKey: ['ai', 'status'] });
+      toast.success('AI consent revoked.');
+    } catch (err) {
+      toast.error(extractApiError(err));
+    }
   };
 
   const sendRagChat = async (e: React.FormEvent) => {

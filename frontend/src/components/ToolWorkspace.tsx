@@ -22,6 +22,9 @@ import type { useJobRunner } from '@/hooks/useJobRunner';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { useWorkspaceStore } from '@/stores/useWorkspaceStore';
 import type { ToolDefinition } from '@/types';
+import { toast } from 'sonner';
+import { extractApiError } from '@/services/api';
+import { downloadProtectedFile } from '@/utils/download';
 import { formatBytes, formatDurationMs } from '@/utils/format';
 import { Badge, Card, ProgressBar } from './ui/Primitives';
 import { Button } from './ui/Button';
@@ -32,6 +35,8 @@ interface ToolWorkspaceProps {
   files: File[];
   setFiles: (files: File[]) => void;
   requireFiles?: boolean;
+  optionalFiles?: boolean;
+  disableExecute?: boolean;
   onExecute: () => void;
   executeLabel?: string;
   children?: ReactNode;
@@ -45,6 +50,8 @@ export function ToolWorkspace({
   files,
   setFiles,
   requireFiles = true,
+  optionalFiles = false,
+  disableExecute = false,
   onExecute,
   executeLabel = 'Process Now',
   children,
@@ -97,18 +104,18 @@ export function ToolWorkspace({
     },
   });
 
-  const imagePreviews = useMemo(() => {
-    return files
+  const [imagePreviews, setImagePreviews] = useState<Array<{ name: string; url: string }>>([]);
+
+  useEffect(() => {
+    const created = files
       .filter((f) => f.type.startsWith('image/'))
       .slice(0, 4)
       .map((f) => ({ name: f.name, url: URL.createObjectURL(f) }));
-  }, [files]);
-
-  useEffect(() => {
+    setImagePreviews(created);
     return () => {
-      imagePreviews.forEach((p) => URL.revokeObjectURL(p.url));
+      created.forEach((p) => URL.revokeObjectURL(p.url));
     };
-  }, [imagePreviews]);
+  }, [files]);
 
   const relatedTools = useMemo(
     () => tool.related_slugs.map((slug) => catalog.find((t) => t.slug === slug)).filter(Boolean) as ToolDefinition[],
@@ -162,7 +169,7 @@ export function ToolWorkspace({
       </div>
 
       {/* 2, 3, 4. Dropzone + File validation + Selected files */}
-      {requireFiles && (
+      {(requireFiles || optionalFiles) && (
         <Card className="space-y-4">
           <div
             {...getRootProps()}
@@ -253,7 +260,7 @@ export function ToolWorkspace({
         <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:gap-3">
           <Button
             onClick={onExecute}
-            disabled={isRunning || (requireFiles && files.length === 0)}
+            disabled={isRunning || disableExecute || (requireFiles && files.length === 0)}
             size="lg"
             className="w-full sm:w-auto"
           >
@@ -310,13 +317,18 @@ export function ToolWorkspace({
             </div>
 
             {runner.job.output_files.length > 1 && (
-              <a
-                href={runner.getZipDownloadUrl(runner.job.id)}
+              <button
+                type="button"
+                onClick={() =>
+                  downloadProtectedFile(runner.getZipDownloadUrl(runner.job!.id), `${tool.slug}_outputs.zip`).catch((err) =>
+                    toast.error(extractApiError(err)),
+                  )
+                }
                 className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl bg-zinc-950 px-3.5 py-2 text-xs font-medium text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
               >
                 <Archive className="h-4 w-4" />
                 Download All as ZIP
-              </a>
+              </button>
             )}
           </div>
 
@@ -356,14 +368,18 @@ export function ToolWorkspace({
                       {formatBytes(out.size_bytes)} · {out.mime_type}
                     </div>
                   </div>
-                  <a
-                    href={runner.getDownloadUrl(out.id)}
-                    download={out.original_filename}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadProtectedFile(runner.getDownloadUrl(out.id), out.original_filename).catch((err) =>
+                        toast.error(extractApiError(err)),
+                      )
+                    }
                     className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-zinc-950 px-3.5 py-2 text-xs font-medium text-white hover:bg-zinc-800 sm:min-h-[36px] sm:py-1.5 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
                   >
                     <Download className="h-3.5 w-3.5" />
                     Download
-                  </a>
+                  </button>
                 </div>
               ))}
             </div>

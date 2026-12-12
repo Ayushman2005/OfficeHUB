@@ -27,6 +27,7 @@ from app.models.user import User
 from app.schemas.jobs import ProcessingJobOut
 from app.services.job_service import JobCoordinator
 from app.services.storage_service import StorageService
+from app.utils.file_security import safe_join, sanitize_filename
 
 router = APIRouter(prefix="/workflows", tags=["Workflows"])
 
@@ -47,13 +48,13 @@ class WorkflowStep(BaseModel):
 
 class WorkflowCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
-    description: str = ""
+    description: str = Field(default="", max_length=500)
     steps: list[WorkflowStep] = Field(min_length=1, max_length=10)
 
 
 class WorkflowUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
-    description: str | None = None
+    description: str | None = Field(default=None, max_length=500)
     steps: list[WorkflowStep] | None = Field(default=None, min_length=1, max_length=10)
 
 
@@ -92,7 +93,8 @@ def _build_chained_processor(steps: list[dict[str, Any]]):
                     step_dir.mkdir(parents=True, exist_ok=True)
                     next_paths: list[Path] = []
                     for o_idx, out in enumerate(outputs):
-                        out_path = step_dir / f"{o_idx}_{out['filename']}"
+                        safe_out = sanitize_filename(str(out["filename"]))
+                        out_path = safe_join(step_dir, f"{o_idx}_{safe_out}")
                         out_path.write_bytes(out["data"])
                         next_paths.append(out_path)
                     current_paths = next_paths

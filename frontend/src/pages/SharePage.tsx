@@ -23,6 +23,8 @@ export function SharePage() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    setError(null);
+    setMeta(null);
     api
       .get<ShareMeta>(`/files/share/${token}`)
       .then((res) => setMeta(res.data))
@@ -40,8 +42,10 @@ export function SharePage() {
       const a = document.createElement('a');
       a.href = url;
       a.download = meta?.filename || 'download';
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       toast.success('Download started');
     } catch (err) {
       toast.error(extractApiError(err));

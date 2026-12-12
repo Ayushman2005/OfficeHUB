@@ -142,10 +142,21 @@ async def admin_update_user(
         raise NotFoundError("User not found.")
     if user.id == admin.id and payload.is_active is False:
         raise ValidationError("Administrators cannot deactivate their own account.")
+    if user.id == admin.id and payload.role is not None and payload.role != admin.role:
+        raise ValidationError("Administrators cannot change their own role.")
     if payload.is_active is not None:
         user.is_active = payload.is_active
     if payload.role is not None:
         user.role = payload.role
+    db.add(
+        AuditLog(
+            actor_user_id=admin.id,
+            event_type="admin.user_updated",
+            target_type="user",
+            target_id=str(user.id),
+            metadata_json={"role": user.role, "is_active": user.is_active},
+        )
+    )
     await db.commit()
     return {"id": str(user.id), "role": user.role, "is_active": user.is_active}
 
@@ -175,7 +186,7 @@ async def admin_list_tools(
 async def admin_update_tool(
     tool_slug: str,
     payload: AdminToolConfigUpdate,
-    _admin: User = Depends(require_admin),
+    admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     cfg = (await db.execute(select(ToolConfig).where(ToolConfig.tool_slug == tool_slug))).scalar_one_or_none()
@@ -185,6 +196,15 @@ async def admin_update_tool(
         val = getattr(payload, field)
         if val is not None:
             setattr(cfg, field, val)
+    db.add(
+        AuditLog(
+            actor_user_id=admin.id,
+            event_type="admin.tool_updated",
+            target_type="tool_config",
+            target_id=tool_slug,
+            metadata_json={"is_enabled": cfg.is_enabled, "max_file_size_mb": cfg.max_file_size_mb},
+        )
+    )
     await db.commit()
     return {"tool_slug": cfg.tool_slug, "is_enabled": cfg.is_enabled, "max_file_size_mb": cfg.max_file_size_mb}
 

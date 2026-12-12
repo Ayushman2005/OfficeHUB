@@ -4,7 +4,7 @@ import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recha
 import { api, extractApiError } from '@/services/api';
 import { useThemeStore } from '@/stores/useThemeStore';
 import { Button } from '@/components/ui/Button';
-import { Badge, Card } from '@/components/ui/Primitives';
+import { Badge, Card, Skeleton } from '@/components/ui/Primitives';
 import { formatBytes } from '@/utils/format';
 
 interface AdminOverview {
@@ -26,7 +26,7 @@ export function AdminPage() {
   const resolvedTheme = useThemeStore((s) => s.resolved);
   const monochromeInk = resolvedTheme === 'dark' ? '#fafafa' : '#09090b';
 
-  const { data: overview, isError } = useQuery({
+  const { data: overview, isError, isLoading } = useQuery({
     queryKey: ['admin', 'overview'],
     queryFn: async () => (await api.get<AdminOverview>('/admin/overview')).data,
   });
@@ -48,6 +48,15 @@ export function AdminPage() {
     enabled: Boolean(overview),
     queryFn: async () => (await api.get<Array<Record<string, unknown>>>('/admin/feedback')).data,
   });
+
+  if (isLoading) {
+    return (
+      <div className="mx-auto max-w-7xl space-y-4">
+        <Skeleton className="h-12 w-64" />
+        <Skeleton className="h-40" />
+      </div>
+    );
+  }
 
   if (isError) {
     return (

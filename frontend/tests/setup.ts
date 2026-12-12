@@ -1,4 +1,34 @@
 import '@testing-library/jest-dom/vitest';
+import type { AxiosResponse, InternalAxiosRequestConfig } from 'axios';
+import { api } from '@/services/api';
+
+api.defaults.adapter = async (config: InternalAxiosRequestConfig): Promise<AxiosResponse> => {
+  const url = config.url || '';
+  if (url.includes('/system/tools')) {
+    return { data: { tools: [] }, status: 200, statusText: 'OK', headers: {}, config };
+  }
+  if (url.includes('/system/capabilities')) {
+    return {
+      data: {
+        google_oauth_enabled: false,
+        firebase_auth_enabled: false,
+        firebase_web_config: null,
+        ai_enabled: false,
+        ai_providers: [],
+        ocr_engine: 'rapidocr',
+        ffmpeg_source: 'imageio-ffmpeg',
+        office_pdf_engine: 'reportlab',
+        retention_minutes: 60,
+        max_upload_size_mb: 100,
+      },
+      status: 200,
+      statusText: 'OK',
+      headers: {},
+      config,
+    };
+  }
+  return { data: {}, status: 200, statusText: 'OK', headers: {}, config };
+};
 
 const storageMap = new Map<string, string>();
 const memoryStorage: Storage = {

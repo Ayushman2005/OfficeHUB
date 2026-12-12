@@ -1,7 +1,9 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Clock, Download, Star } from 'lucide-react';
-import { api, API_BASE_URL } from '@/services/api';
+import { toast } from 'sonner';
+import { api, extractApiError } from '@/services/api';
+import { downloadProtectedFile } from '@/utils/download';
 import { useToolCatalog } from '@/hooks/useCatalog';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { useWorkspaceStore } from '@/stores/useWorkspaceStore';
@@ -41,13 +43,18 @@ export function RecentFilesPage() {
                     {formatBytes(f.size_bytes)} · {f.is_output ? 'Processed Output' : 'Upload'}
                   </div>
                 </div>
-                <a
-                  href={`${API_BASE_URL}/jobs/files/${f.id}/download`}
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadProtectedFile(`/jobs/files/${f.id}/download`, f.original_filename).catch((err) =>
+                      toast.error(extractApiError(err)),
+                    )
+                  }
                   className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl bg-zinc-950 px-3 py-1.5 text-xs font-medium text-white hover:bg-zinc-800 sm:min-h-[34px] dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
                 >
                   <Download className="h-3.5 w-3.5" />
                   Download
-                </a>
+                </button>
               </div>
             ))}
           </div>
@@ -82,12 +89,18 @@ export function RecentFilesPage() {
                     {job.status}
                   </Badge>
                   {job.output_files[0] && (
-                    <a
-                      href={`${API_BASE_URL}/jobs/files/${job.output_files[0].id}/download`}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadProtectedFile(
+                          `/jobs/files/${job.output_files[0].id}/download`,
+                          job.output_files[0].original_filename,
+                        ).catch((err) => toast.error(extractApiError(err)))
+                      }
                       className="text-xs font-semibold text-zinc-950 underline dark:text-white"
                     >
                       Download
-                    </a>
+                    </button>
                   )}
                 </div>
               </div>

@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from datetime import timedelta
+from datetime import timedelta, timezone
 from pathlib import Path
 
 from fastapi import UploadFile
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.core.database import utcnow
 from app.core.exceptions import AuthorizationError, FileTooLargeError, NotFoundError
 from app.core.logging import get_logger
+from app.models.ai import DocumentChunk
 from app.models.files import ProcessingJob, UploadedFile
 from app.utils.file_security import (
     compute_sha256,
@@ -79,7 +81,7 @@ class StorageService:
             allowed_extensions=allowed_extensions,
             max_bytes=limit,
         )
-        scan_bytes_with_clamav(data, self.settings)
+        await asyncio.to_thread(scan_bytes_with_clamav, data, self.settings)
 
         return await self.save_bytes(
             db,
@@ -111,8 +113,12 @@ class StorageService:
         ext = Path(safe_name).suffix.lower()
         rel_path = f"{folder}/{'outputs' if is_output else 'uploads'}/{file_id}{ext}"
         abs_path = self.resolve_path(rel_path)
-        abs_path.parent.mkdir(parents=True, exist_ok=True)
-        abs_path.write_bytes(data)
+
+        def _write_disk() -> None:
+            abs_path.parent.mkdir(parents=True, exist_ok=True)
+            abs_path.write_bytes(data)
+
+        await asyncio.to_thread(_write_disk)
 
         ttl = retention_minutes or self.settings.FILE_RETENTION_MINUTES
         expires_at = utcnow() + timedelta(minutes=ttl)
@@ -150,8 +156,6 @@ class StorageService:
 
         expires = record.expires_at
         if expires.tzinfo is None:
-            from datetime import timezone
-
             expires = expires.replace(tzinfo=timezone.utc)
         if expires <= utcnow():
             raise NotFoundError("File has expired and is scheduled for deletion.")
@@ -160,8 +164,10 @@ class StorageService:
             if user_id != record.user_id:
                 raise AuthorizationError("You do not have permission to access this file.")
         elif record.guest_session_id is not None:
-            if guest_session_id != record.guest_session_id and user_id is None:
+            if guest_session_id != record.guest_session_id:
                 raise AuthorizationError("Guest session mismatch for this file.")
+        else:
+            raise AuthorizationError("You do not have permission to access this file.")
 
         abs_path = self.resolve_path(record.stored_path)
         if not abs_path.exists():
@@ -169,13 +175,14 @@ class StorageService:
         return record
 
     async def delete_file_artifact(self, db: AsyncSession, record: UploadedFile) -> None:
-        """Delete physical file from disk and mark metadata deleted."""
+        """Delete physical file from disk, purge derived chunks, and mark metadata deleted."""
         try:
             abs_path = self.resolve_path(record.stored_path)
             if abs_path.exists():
-                abs_path.unlink(missing_ok=True)
+                await asyncio.to_thread(abs_path.unlink, missing_ok=True)
         except Exception:
             logger.warning("Failed removing expired artifact path", extra={"extra_data": {"file_id": str(record.id)}})
+        await db.execute(delete(DocumentChunk).where(DocumentChunk.file_id == record.id))
         record.deleted_at = utcnow()
         await db.flush()
 
@@ -193,7 +200,7 @@ class StorageService:
             count += 1
 
         job_stmt = select(ProcessingJob).where(
-            ProcessingJob.status.in_(("queued", "completed", "failed", "cancelled")),
+            ProcessingJob.status.in_(("queued", "processing", "completed", "failed", "cancelled")),
             ProcessingJob.expires_at <= now,
         )
         expired_jobs = (await db.execute(job_stmt)).scalars().all()

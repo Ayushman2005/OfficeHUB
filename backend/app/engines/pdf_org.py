@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import io
 import re
 from pathlib import Path
@@ -108,15 +109,20 @@ def reorder_pages(inputs: list[Path], params: dict[str, Any], progress: Progress
     reader = open_pypdf_reader(inputs[0])
     total = len(reader.pages)
     raw_order = params.get("order")
-    if isinstance(raw_order, str):
-        order = [int(x.strip()) for x in raw_order.split(",") if x.strip()]
-    elif isinstance(raw_order, list):
-        order = [int(x) for x in raw_order]
-    else:
-        raise ValidationError("Provide page order as comma-separated 1-based page numbers, e.g. '3,1,2'.")
+    try:
+        if isinstance(raw_order, str):
+            order = [int(x.strip()) for x in raw_order.split(",") if x.strip()]
+        elif isinstance(raw_order, list):
+            order = [int(x) for x in raw_order]
+        else:
+            raise ValidationError("Provide page order as comma-separated 1-based page numbers, e.g. '3,1,2'.")
+    except ValueError as exc:
+        raise ValidationError("Page order must contain only valid integers.") from exc
 
     if not order or any(p < 1 or p > total for p in order):
         raise ValidationError(f"All page numbers in order must be within 1..{total}.")
+    if len(order) > 2000:
+        raise ValidationError("Reordered output cannot exceed 2000 pages.")
     writer = PdfWriter()
     for idx, p in enumerate(order):
         progress(int(20 + (idx / len(order)) * 70), f"Placing page {p}")
@@ -127,7 +133,10 @@ def reorder_pages(inputs: list[Path], params: dict[str, Any], progress: Progress
 
 
 def rotate_pages(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
-    angle = int(params.get("angle", 90))
+    try:
+        angle = int(params.get("angle", 90))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Rotation angle must be an integer multiple of 90.") from exc
     if angle % 90 != 0:
         raise ValidationError("Rotation angle must be a multiple of 90 degrees (90, 180, 270).")
     reader = open_pypdf_reader(inputs[0])
@@ -148,7 +157,12 @@ def duplicate_pages(inputs: list[Path], params: dict[str, Any], progress: Progre
     reader = open_pypdf_reader(inputs[0])
     total = len(reader.pages)
     target = set(parse_page_spec(str(params.get("pages", "1")), total))
-    copies = max(1, min(10, int(params.get("copies", 1))))
+    try:
+        copies = max(1, min(10, int(params.get("copies", 1))))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Copies must be a positive integer.") from exc
+    if total + len(target) * copies > 2000:
+        raise ValidationError("Resulting duplicated document would exceed maximum 2000-page limit.")
     writer = PdfWriter()
     for idx, page in enumerate(reader.pages):
         progress(int(20 + (idx / total) * 70), f"Processing page {idx + 1}")
@@ -162,16 +176,21 @@ def duplicate_pages(inputs: list[Path], params: dict[str, Any], progress: Progre
 
 
 def crop_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
-    left = float(params.get("left", 20))
-    right = float(params.get("right", 20))
-    top = float(params.get("top", 20))
-    bottom = float(params.get("bottom", 20))
+    try:
+        left = float(params.get("left", 20))
+        right = float(params.get("right", 20))
+        top = float(params.get("top", 20))
+        bottom = float(params.get("bottom", 20))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Crop margins must be valid numbers.") from exc
+    if min(left, right, top, bottom) < 0:
+        raise ValidationError("Crop margins cannot be negative.")
     doc = open_fitz_doc(inputs[0])
     try:
         total = doc.page_count
-        target = set(parse_page_spec(str(params.get("pages", "all")), total))
-        for idx in target:
-            progress(int(20 + (idx / max(1, len(target))) * 70), f"Cropping page {idx + 1}")
+        sorted_targets = sorted(parse_page_spec(str(params.get("pages", "all")), total))
+        for p_i, idx in enumerate(sorted_targets):
+            progress(int(20 + (p_i / max(1, len(sorted_targets))) * 70), f"Cropping page {idx + 1}")
             page = doc[idx]
             rect = page.rect
             new_rect = fitz.Rect(
@@ -182,11 +201,14 @@ def crop_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -
             )
             if new_rect.width <= 10 or new_rect.height <= 10:
                 raise ValidationError("Crop margins are too large for page dimensions.")
-            page.set_cropbox(new_rect)
+            unrotated_rect = (new_rect * page.derotation_matrix) & page.mediabox
+            if unrotated_rect.width <= 10 or unrotated_rect.height <= 10:
+                raise ValidationError("Crop margins fall outside page bounds.")
+            page.set_cropbox(unrotated_rect)
         data = doc.tobytes(garbage=3, deflate=True)
     finally:
         doc.close()
-    return _out_pdf(data, "cropped.pdf", {"cropped_pages": len(target)}, engine="pymupdf")
+    return _out_pdf(data, "cropped.pdf", {"cropped_pages": len(sorted_targets)}, engine="pymupdf")
 
 
 def compress_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
@@ -198,8 +220,11 @@ def compress_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressC
         "scanned": {"dpi": 110, "quality": 50, "grayscale": True},
     }
     cfg = presets.get(level, presets["medium"])
-    image_quality = int(params.get("image_quality", cfg["quality"]))
-    max_dpi = int(params.get("image_dpi", cfg["dpi"]))
+    try:
+        image_quality = int(params.get("image_quality", cfg["quality"]))
+        max_dpi = int(params.get("image_dpi", cfg["dpi"]))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Image quality and DPI must be integers.") from exc
     grayscale = bool(params.get("grayscale_scanned", cfg["grayscale"]))
 
     orig_bytes = inputs[0].read_bytes()
@@ -212,29 +237,28 @@ def compress_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressC
             page = doc[p_idx]
             for img_info in page.get_images(full=True):
                 xref = img_info[0]
-                if xref in processed_xrefs:
+                smask = img_info[1] if len(img_info) > 1 else 0
+                if xref in processed_xrefs or smask:
                     continue
                 processed_xrefs.add(xref)
                 try:
                     base = doc.extract_image(xref)
-                    pil_img = Image.open(io.BytesIO(base["image"]))
-                    if grayscale:
-                        pil_img = pil_img.convert("L")
-                    elif pil_img.mode not in ("RGB", "L"):
-                        pil_img = pil_img.convert("RGB")
+                    if not base or not base.get("image"):
+                        continue
+                    with Image.open(io.BytesIO(base["image"])) as raw_pil:
+                        pil_img = raw_pil.convert("L") if grayscale else (raw_pil if raw_pil.mode in ("RGB", "L") else raw_pil.convert("RGB"))
+                        scale = min(1.0, max_dpi / 150.0)
+                        if scale < 1.0:
+                            new_w = max(32, int(pil_img.width * scale))
+                            new_h = max(32, int(pil_img.height * scale))
+                            pil_img = pil_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
-                    scale = min(1.0, max_dpi / 150.0)
-                    if scale < 1.0:
-                        new_w = max(32, int(pil_img.width * scale))
-                        new_h = max(32, int(pil_img.height * scale))
-                        pil_img = pil_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-
-                    buf = io.BytesIO()
-                    pil_img.save(buf, format="JPEG", quality=max(20, min(95, image_quality)), optimize=True)
+                        buf = io.BytesIO()
+                        pil_img.save(buf, format="JPEG", quality=max(20, min(95, image_quality)), optimize=True)
                     new_bytes = buf.getvalue()
                     if len(new_bytes) < len(base["image"]):
                         page.replace_image(xref, stream=new_bytes)
-                except Exception:
+                except (OSError, ValueError, RuntimeError):
                     continue
 
         progress(85, "Compressing PDF object streams")
@@ -322,9 +346,12 @@ def unlock_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressCb)
 
 def watermark_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
     text = str(params.get("text", "CONFIDENTIAL")).strip() or "CONFIDENTIAL"
-    opacity = max(0.05, min(0.9, float(params.get("opacity", 0.25))))
-    font_size = max(12, min(120, int(params.get("font_size", 48))))
-    angle = int(params.get("angle", 45))
+    try:
+        opacity = max(0.05, min(0.9, float(params.get("opacity", 0.25))))
+        font_size = max(12, min(120, int(params.get("font_size", 48))))
+        angle = int(params.get("angle", 45))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Invalid watermark opacity, font size, or angle.") from exc
 
     reader = open_pypdf_reader(inputs[0])
     total = len(reader.pages)
@@ -356,7 +383,10 @@ def watermark_pdf(inputs: list[Path], params: dict[str, Any], progress: Progress
 
 def add_page_numbers(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
     position = str(params.get("position", "bottom-center"))
-    start_num = int(params.get("start_number", 1))
+    try:
+        start_num = int(params.get("start_number", 1))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Start number must be an integer.") from exc
     fmt = str(params.get("format", "Page {n} of {total}"))
 
     reader = open_pypdf_reader(inputs[0])
@@ -394,9 +424,13 @@ def redact_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressCb)
     raw_terms = params.get("terms", [])
     if isinstance(raw_terms, str):
         terms = [t.strip() for t in re.split(r"[\n,]+", raw_terms) if t.strip()]
-    else:
+    elif isinstance(raw_terms, list):
         terms = [str(t).strip() for t in raw_terms if str(t).strip()]
+    else:
+        raise ValidationError("Redaction terms must be a list or comma/newline-separated text.")
     rects = params.get("rects", [])
+    if not isinstance(rects, list):
+        raise ValidationError("Redaction rects must be a list of coordinate objects.")
 
     if not terms and not rects:
         raise ValidationError("Specify text terms or bounding boxes to permanently redact.")
@@ -413,11 +447,18 @@ def redact_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressCb)
                     page.add_redact_annot(hit, fill=(0, 0, 0))
                     redaction_count += 1
             for r in rects:
-                if int(r.get("page", 1)) == idx + 1:
-                    rect = fitz.Rect(float(r["x0"]), float(r["y0"]), float(r["x1"]), float(r["y1"]))
+                if not isinstance(r, dict):
+                    raise ValidationError("Each redaction rectangle must be an object.")
+                try:
+                    r_page = int(r.get("page", 1))
+                    rect = fitz.Rect(float(r["x0"]), float(r["y0"]), float(r["x1"]), float(r["y1"])).normalize()
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise ValidationError("Invalid redaction rectangle coordinates.") from exc
+                if r_page == idx + 1 and rect.width > 0 and rect.height > 0:
                     page.add_redact_annot(rect, fill=(0, 0, 0))
                     redaction_count += 1
             page.apply_redactions()
+        doc.set_metadata({})
         data = doc.tobytes(garbage=4, deflate=True)
     finally:
         doc.close()
@@ -426,11 +467,16 @@ def redact_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressCb)
 
 
 def sign_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
-    page_num = max(1, int(params.get("page", 1)))
-    x = float(params.get("x", 72))
-    y = float(params.get("y", 650))
-    width = float(params.get("width", 180))
-    height = float(params.get("height", 64))
+    try:
+        page_num = max(1, int(params.get("page", 1)))
+        x = float(params.get("x", 72))
+        y = float(params.get("y", 650))
+        width = float(params.get("width", 180))
+        height = float(params.get("height", 64))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Signature placement coordinates and size must be numeric.") from exc
+    if width <= 0 or height <= 0:
+        raise ValidationError("Signature width and height must be positive.")
     sig_data_url = str(params.get("signature_data_url", "")).strip()
     typed_sig = str(params.get("typed_signature", "")).strip()
 
@@ -442,11 +488,25 @@ def sign_pdf(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -
         rect = fitz.Rect(x, y, x + width, y + height)
 
         progress(50, f"Placing electronic signature on page {page_num}")
-        if sig_data_url.startswith("data:image/") and "," in sig_data_url:
+        if sig_data_url:
+            if not re.match(r"^data:image/(png|jpeg|jpg|webp);base64,", sig_data_url, flags=re.IGNORECASE):
+                raise ValidationError("Signature image must be a base64 PNG, JPEG, or WebP data URL.")
             b64 = sig_data_url.split(",", 1)[1]
-            img_bytes = base64.b64decode(b64)
+            if len(b64) > 8_000_000:
+                raise ValidationError("Signature image exceeds maximum size.")
+            try:
+                img_bytes = base64.b64decode(b64, validate=True)
+                with Image.open(io.BytesIO(img_bytes)) as sig_img:
+                    sig_img.verify()
+            except (binascii.Error, Exception) as exc:
+                raise ValidationError("Invalid signature image payload.") from exc
             page.insert_image(rect, stream=img_bytes, keep_proportion=True)
         elif len(inputs) > 1:
+            try:
+                with Image.open(inputs[1]) as sig_img:
+                    sig_img.verify()
+            except Exception as exc:
+                raise CorruptedFileError("Uploaded signature file is not a valid image.") from exc
             page.insert_image(rect, filename=str(inputs[1]), keep_proportion=True)
         elif typed_sig:
             page.insert_textbox(rect, typed_sig, fontsize=22, fontname="times-italic", color=(0.08, 0.14, 0.45))
@@ -465,11 +525,11 @@ def edit_pdf_metadata(inputs: list[Path], params: dict[str, Any], progress: Prog
     try:
         current = dict(doc.metadata or {})
         updated = {
-            "title": str(params.get("title", current.get("title", ""))),
-            "author": str(params.get("author", current.get("author", ""))),
-            "subject": str(params.get("subject", current.get("subject", ""))),
-            "keywords": str(params.get("keywords", current.get("keywords", ""))),
-            "creator": str(params.get("creator", current.get("creator", "OfficeHub"))),
+            "title": str(params.get("title") if params.get("title") is not None else (current.get("title") or "")),
+            "author": str(params.get("author") if params.get("author") is not None else (current.get("author") or "")),
+            "subject": str(params.get("subject") if params.get("subject") is not None else (current.get("subject") or "")),
+            "keywords": str(params.get("keywords") if params.get("keywords") is not None else (current.get("keywords") or "")),
+            "creator": str(params.get("creator") if params.get("creator") is not None else (current.get("creator") or "OfficeHub")),
         }
         doc.set_metadata(updated)
         data = doc.tobytes(garbage=3, deflate=True)

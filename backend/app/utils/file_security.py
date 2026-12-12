@@ -112,6 +112,8 @@ def _detect_magic_mime(head: bytes, ext: str) -> str | None:
         return "application/pdf"
     if ext == ".svg" and b"<svg" in head.lower():
         return "image/svg+xml"
+    if ext == ".svg":
+        return None
     if ext in TEXT_LIKE_EXTENSIONS:
         try:
             head[:4096].decode("utf-8")
@@ -161,8 +163,11 @@ def validate_uploaded_bytes(
 
     detected_mime = _detect_magic_mime(head, ext)
     if ext == ".pdf" and not head.lstrip().startswith(b"%PDF-"):
-        # Allow PDF repair tool to receive slightly damaged PDFs that still contain %PDF header within first 1KB
-        if b"%PDF-" not in data[:1024]:
+        # Allow PDF repair tool to receive slightly damaged PDFs that still contain %PDF header within first 1KB,
+        # while rejecting HTML/script polyglot wrappers masquerading as PDFs.
+        pdf_offset = data[:1024].find(b"%PDF-")
+        prefix = head[:pdf_offset].lower() if pdf_offset > 0 else b""
+        if pdf_offset < 0 or b"<html" in prefix or b"<script" in prefix or b"<svg" in prefix:
             raise UnsupportedFormatError("File does not have a valid PDF signature.")
         detected_mime = "application/pdf"
 
@@ -170,9 +175,42 @@ def validate_uploaded_bytes(
         if head.startswith(b"PK\x03\x04"):
             detected_mime = EXTENSION_MIME_MAP[ext]
 
+    _COMPATIBLE_MIMES: dict[str, set[str]] = {
+        ".pdf": {"application/pdf"},
+        ".jpg": {"image/jpeg"},
+        ".jpeg": {"image/jpeg"},
+        ".png": {"image/png"},
+        ".webp": {"image/webp"},
+        ".gif": {"image/gif"},
+        ".bmp": {"image/bmp", "image/x-ms-bmp"},
+        ".tif": {"image/tiff"},
+        ".tiff": {"image/tiff"},
+        ".heic": {"image/heic", "image/heif", "image/avif", "application/octet-stream"},
+        ".heif": {"image/heif", "image/heic", "application/octet-stream"},
+        ".ico": {"image/x-icon", "image/vnd.microsoft.icon"},
+        ".svg": {"image/svg+xml"},
+        ".zip": {"application/zip", "application/x-zip-compressed"},
+        ".mp3": {"audio/mpeg", "audio/mp3"},
+        ".wav": {"audio/wav", "audio/x-wav", "audio/vnd.wave"},
+        ".aac": {"audio/aac", "audio/x-aac", "audio/mp4"},
+        ".ogg": {"audio/ogg", "application/ogg"},
+        ".flac": {"audio/flac", "audio/x-flac"},
+        ".m4a": {"audio/mp4", "audio/x-m4a", "video/mp4"},
+        ".mp4": {"video/mp4", "application/mp4"},
+        ".mov": {"video/quicktime"},
+        ".avi": {"video/x-msvideo", "video/avi"},
+        ".mkv": {"video/x-matroska"},
+        ".webm": {"video/webm", "audio/webm"},
+    }
+    if ext in _COMPATIBLE_MIMES and detected_mime is not None:
+        if detected_mime.lower() not in _COMPATIBLE_MIMES[ext]:
+            raise UnsupportedFormatError(
+                f"File signature '{detected_mime}' does not match extension '{ext}'."
+            )
+
     if not detected_mime:
         guessed, _ = mimetypes.guess_type(safe_name)
-        if ext in TEXT_LIKE_EXTENSIONS and b"\x00" not in head[:4096]:
+        if ext in TEXT_LIKE_EXTENSIONS and ext != ".svg" and b"\x00" not in head[:4096]:
             detected_mime = guessed or "text/plain"
         else:
             raise UnsupportedFormatError("Could not verify file signature against a supported format.")
@@ -238,8 +276,16 @@ def scan_bytes_with_clamav(data: bytes, settings: Settings | None = None) -> Non
                 chunk = data[offset : offset + chunk_size]
                 sock.sendall(struct.pack("!I", len(chunk)) + chunk)
             sock.sendall(struct.pack("!I", 0))
-            reply = sock.recv(4096).decode("utf-8", errors="ignore")
-            if "FOUND" in reply:
+            reply_chunks: list[bytes] = []
+            while True:
+                part = sock.recv(4096)
+                if not part:
+                    break
+                reply_chunks.append(part)
+                if b"\x00" in part or len(b"".join(reply_chunks)) > 16384:
+                    break
+            reply = b"".join(reply_chunks).decode("utf-8", errors="ignore").strip("\x00 \r\n")
+            if "FOUND" in reply or not reply.endswith("OK"):
                 raise ValidationError("File rejected by malware scanner.", code="MALWARE_DETECTED")
     except OSError as exc:
         raise ValidationError("Malware scanner unavailable; upload blocked by security policy.") from exc

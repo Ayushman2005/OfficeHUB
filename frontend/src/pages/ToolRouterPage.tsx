@@ -40,35 +40,36 @@ export function ToolRouterPage() {
   }
 
   if (tool.category === 'pdf') {
-    return <PdfToolStudio tool={tool} />;
+    return <PdfToolStudio key={tool.slug} tool={tool} />;
   }
   if (tool.category === 'image') {
-    return <ImageToolStudio tool={tool} />;
+    return <ImageToolStudio key={tool.slug} tool={tool} />;
   }
   if (tool.category === 'document') {
-    return <DocumentToolStudio tool={tool} />;
+    return <DocumentToolStudio key={tool.slug} tool={tool} />;
   }
   if (tool.category === 'spreadsheet') {
-    return <SpreadsheetToolStudio tool={tool} />;
+    return <SpreadsheetToolStudio key={tool.slug} tool={tool} />;
   }
   if (tool.category === 'files') {
-    return <FilesToolStudio tool={tool} />;
+    return <FilesToolStudio key={tool.slug} tool={tool} />;
   }
   if (tool.category === 'media') {
-    return <MediaToolStudio tool={tool} />;
+    return <MediaToolStudio key={tool.slug} tool={tool} />;
   }
   if (tool.category === 'productivity') {
-    if (tool.slug === 'todo-planner') return <WorkspacePage initialTab="tasks" />;
-    if (tool.slug === 'notes-workspace') return <WorkspacePage initialTab="notes" />;
-    if (tool.slug === 'expense-tracker') return <WorkspacePage initialTab="expenses" />;
-    return <InstantProductivityPage tool={tool} />;
+    if (tool.slug === 'todo-planner') return <WorkspacePage key={tool.slug} initialTab="tasks" />;
+    if (tool.slug === 'notes-workspace') return <WorkspacePage key={tool.slug} initialTab="notes" />;
+    if (tool.slug === 'expense-tracker') return <WorkspacePage key={tool.slug} initialTab="expenses" />;
+    return <InstantProductivityPage key={tool.slug} tool={tool} />;
   }
   if (tool.category === 'ai') {
-    return <AIAssistantPage />;
+    return <AIAssistantPage key={tool.slug} />;
   }
 
   return (
     <ToolWorkspace
+      key={tool.slug}
       tool={tool}
       runner={runner}
       files={files}

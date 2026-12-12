@@ -546,6 +546,8 @@ export function PdfToolStudio({ tool }: { tool: ToolDefinition }) {
       files={files}
       setFiles={setFiles}
       requireFiles={!noUploadNeeded}
+      optionalFiles={tool.slug === 'html-to-pdf' || tool.slug === 'text-to-pdf'}
+      disableExecute={isClientViewer}
       onExecute={handleExecute}
       executeLabel={isClientViewer ? 'Loaded in Browser Viewer' : 'Process PDF'}
       beforeAfterSlot={resultPreview()}

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Trash2 } from 'lucide-react';
@@ -25,6 +25,13 @@ export function SettingsPage() {
   const [retention, setRetention] = useState(user?.preferences?.retention_minutes || 60);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
+
+  useEffect(() => {
+    if (user) {
+      setFullName(user.full_name || '');
+      setRetention(user.preferences?.retention_minutes || 60);
+    }
+  }, [user]);
 
   const { data: sessions = [] } = useQuery({
     queryKey: ['auth', 'sessions'],
@@ -74,16 +81,24 @@ export function SettingsPage() {
   };
 
   const revokeSession = async (id: string) => {
-    await api.delete(`/auth/sessions/${id}`);
-    qc.invalidateQueries({ queryKey: ['auth', 'sessions'] });
-    toast.success('Session revoked');
+    try {
+      await api.delete(`/auth/sessions/${id}`);
+      qc.invalidateQueries({ queryKey: ['auth', 'sessions'] });
+      toast.success('Session revoked');
+    } catch (err) {
+      toast.error(extractApiError(err));
+    }
   };
 
   const deleteAccount = async () => {
     if (!window.confirm('Permanently delete your OfficeHub account and all personal workspace data?')) return;
-    await api.delete('/auth/account');
-    await logout();
-    toast.success('Account deleted');
+    try {
+      await api.delete('/auth/account');
+      await logout();
+      toast.success('Account deleted');
+    } catch (err) {
+      toast.error(extractApiError(err));
+    }
   };
 
   return (

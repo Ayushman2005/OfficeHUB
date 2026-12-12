@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useDropzone } from 'react-dropzone';
 import { useQuery } from '@tanstack/react-query';
+import { toast } from 'sonner';
 import { motion } from 'framer-motion';
 import {
   ArrowRight,
@@ -14,7 +15,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { Area, AreaChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { api } from '@/services/api';
+import { api, extractApiError } from '@/services/api';
 import { useRuntimeCapabilities, useToolCatalog } from '@/hooks/useCatalog';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { useThemeStore } from '@/stores/useThemeStore';
@@ -48,11 +49,16 @@ export function DashboardPage() {
       const f = accepted[0];
       if (!f) return;
       setDroppedName(f.name);
-      const res = await api.get<{ recommended: Array<{ slug: string; name: string; category: string; description: string }> }>(
-        '/system/recommend',
-        { params: { filename: f.name } },
-      );
-      setRecommended(res.data.recommended);
+      try {
+        const res = await api.get<{ recommended: Array<{ slug: string; name: string; category: string; description: string }> }>(
+          '/system/recommend',
+          { params: { filename: f.name } },
+        );
+        setRecommended(res.data.recommended);
+      } catch (err) {
+        setRecommended([]);
+        toast.error(extractApiError(err));
+      }
     },
   });
 

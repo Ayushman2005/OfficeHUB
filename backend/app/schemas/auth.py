@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 
 class RegisterRequest(BaseModel):
@@ -47,13 +48,36 @@ class UserProfileUpdate(BaseModel):
     full_name: str = Field(min_length=1, max_length=120)
     avatar_url: str | None = Field(default=None, max_length=500)
 
+    @field_validator("avatar_url")
+    @classmethod
+    def _validate_avatar_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not cleaned.lower().startswith(("https://", "http://")):
+            raise ValueError("Avatar URL must use http:// or https:// scheme.")
+        return cleaned
+
 
 class UserPreferencesUpdate(BaseModel):
     theme: Literal["light", "dark", "system"] | None = None
     ai_consent_granted: bool | None = None
-    default_ai_provider: str | None = Field(default=None, max_length=32)
+    default_ai_provider: Literal["gemini", "groq", "openai"] | None = None
     retention_minutes: int | None = Field(default=None, ge=5, le=1440)
     extra_settings: dict[str, Any] | None = None
+
+    @field_validator("extra_settings")
+    @classmethod
+    def _validate_extra_settings(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        if len(value) > 30:
+            raise ValueError("extra_settings cannot contain more than 30 keys.")
+        if len(json.dumps(value, default=str)) > 4096:
+            raise ValueError("extra_settings payload exceeds maximum allowed size.")
+        return value
 
 
 class UserPreferencesOut(BaseModel):

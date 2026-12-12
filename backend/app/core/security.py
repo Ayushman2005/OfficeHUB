@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -47,6 +49,31 @@ def hash_token(raw_token: str) -> str:
 def generate_opaque_token(nbytes: int = 32) -> str:
     """Generate a URL-safe cryptographically random token."""
     return secrets.token_urlsafe(nbytes)
+
+
+_GUEST_ID_RE = re.compile(r"^gst_[A-Za-z0-9_-]{16,64}$")
+
+
+def sign_guest_session_id(raw_id: str | None = None, settings: Settings | None = None) -> str:
+    """Create and HMAC-sign an isolated guest session token."""
+    cfg = settings or get_settings()
+    gid = raw_id or f"gst_{generate_opaque_token(16)}"
+    sig = hmac.new(cfg.SECRET_KEY.encode("utf-8"), gid.encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+    return f"{gid}.{sig}"
+
+
+def verify_guest_session_token(token: str | None, settings: Settings | None = None) -> str | None:
+    """Verify HMAC signature on a guest session cookie/header; returns raw guest ID or None."""
+    if not token or "." not in token:
+        return None
+    gid, sig = token.rsplit(".", 1)
+    if not _GUEST_ID_RE.match(gid):
+        return None
+    cfg = settings or get_settings()
+    expected = hmac.new(cfg.SECRET_KEY.encode("utf-8"), gid.encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+    if not hmac.compare_digest(sig, expected):
+        return None
+    return gid
 
 
 def create_access_token(

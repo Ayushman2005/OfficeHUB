@@ -24,13 +24,27 @@ async def test_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MAX_UPLOAD_SIZE_MB", "5")
     monkeypatch.setenv("BOOTSTRAP_ADMIN_EMAIL", "admin@test.dev")
     monkeypatch.setenv("BOOTSTRAP_ADMIN_PASSWORD", "AdminTest123!")
+    # Isolate tests from external credentials stored in local .env
+    for external_key in (
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "OPENAI_API_KEY",
+        "FIREBASE_PROJECT_ID",
+        "FIREBASE_API_KEY",
+        "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET",
+        "SMTP_HOST",
+    ):
+        monkeypatch.setenv(external_key, "")
 
     from app.core.config import get_settings
     from app.core.database import Base, dispose_engine, get_session_factory, init_engine
+    from app.core.rate_limit import limiter
     from app.services.auth_service import AuthService
     from app.services.tool_catalog import seed_tool_configs
 
     get_settings.cache_clear()
+    limiter.reset()
     await dispose_engine()
 
     settings = get_settings()

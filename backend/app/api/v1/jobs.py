@@ -9,9 +9,10 @@ from fastapi.responses import FileResponse, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import Actor, get_optional_actor
-from app.core.database import get_db
-from app.core.exceptions import ValidationError
+from app.api.deps import Actor, get_optional_actor, resolve_ws_actor
+from app.core.config import get_settings
+from app.core.database import get_db, get_session_factory
+from app.core.exceptions import OfficeHubError, ValidationError
 from app.models.files import ProcessingJob, UploadedFile
 from app.schemas.jobs import ProcessingJobOut, UploadedFileOut
 from app.services.job_service import JobCoordinator, progress_hub
@@ -19,17 +20,43 @@ from app.services.storage_service import StorageService
 
 router = APIRouter(prefix="/jobs", tags=["Jobs & Files"])
 
+ACTIVE_INLINE_BLOCKED_MIMES = {
+    "text/html",
+    "application/xhtml+xml",
+    "image/svg+xml",
+    "application/xml",
+    "text/xml",
+    "application/javascript",
+    "text/javascript",
+}
 
-async def serialize_job(db: AsyncSession, job: ProcessingJob) -> ProcessingJobOut:
+
+async def serialize_job(
+    db: AsyncSession,
+    job: ProcessingJob,
+    *,
+    files_by_id: dict[uuid.UUID, UploadedFile] | None = None,
+) -> ProcessingJobOut:
     output_files: list[UploadedFileOut] = []
+    parsed_ids: list[uuid.UUID] = []
     for fid in job.output_file_ids:
-        rec = (
-            await db.execute(
-                select(UploadedFile).where(UploadedFile.id == uuid.UUID(fid), UploadedFile.deleted_at.is_(None))
-            )
-        ).scalar_one_or_none()
-        if rec:
-            output_files.append(UploadedFileOut.model_validate(rec))
+        try:
+            parsed_ids.append(uuid.UUID(fid))
+        except ValueError:
+            continue
+
+    if parsed_ids:
+        if files_by_id is None:
+            rows = (
+                await db.execute(
+                    select(UploadedFile).where(UploadedFile.id.in_(parsed_ids), UploadedFile.deleted_at.is_(None))
+                )
+            ).scalars().all()
+            files_by_id = {r.id: r for r in rows}
+        for uid in parsed_ids:
+            rec = files_by_id.get(uid)
+            if rec:
+                output_files.append(UploadedFileOut.model_validate(rec))
 
     return ProcessingJobOut(
         id=job.id,
@@ -87,7 +114,22 @@ async def list_jobs(
     else:
         return []
     rows = (await db.execute(stmt.order_by(ProcessingJob.created_at.desc()).limit(limit))).scalars().all()
-    return [await serialize_job(db, j) for j in rows]
+    all_output_ids: set[uuid.UUID] = set()
+    for job in rows:
+        for fid in job.output_file_ids:
+            try:
+                all_output_ids.add(uuid.UUID(fid))
+            except ValueError:
+                continue
+    files_by_id: dict[uuid.UUID, UploadedFile] = {}
+    if all_output_ids:
+        file_rows = (
+            await db.execute(
+                select(UploadedFile).where(UploadedFile.id.in_(all_output_ids), UploadedFile.deleted_at.is_(None))
+            )
+        ).scalars().all()
+        files_by_id = {r.id: r for r in file_rows}
+    return [await serialize_job(db, j, files_by_id=files_by_id) for j in rows]
 
 
 @router.get("/{job_id}", response_model=ProcessingJobOut)
@@ -128,12 +170,19 @@ async def download_file(
         db, file_id, user_id=actor.user_id, guest_session_id=actor.guest_session_id
     )
     path = storage.resolve_path(rec.stored_path)
-    disposition = "inline" if inline else "attachment"
+    force_attachment = rec.mime_type.lower() in ACTIVE_INLINE_BLOCKED_MIMES
+    disposition = "inline" if (inline and not force_attachment) else "attachment"
+    headers = {
+        "Content-Disposition": f'{disposition}; filename="{rec.original_filename}"',
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox; default-src 'none'",
+        "Cache-Control": "private, no-store",
+    }
     return FileResponse(
         path=str(path),
         media_type=rec.mime_type,
         filename=rec.original_filename,
-        headers={"Content-Disposition": f'{disposition}; filename="{rec.original_filename}"'},
+        headers=headers,
     )
 
 
@@ -159,8 +208,40 @@ async def download_job_zip(
 
 @router.websocket("/ws/{job_id}")
 async def job_progress_ws(websocket: WebSocket, job_id: str) -> None:
+    try:
+        parsed_job_id = uuid.UUID(job_id)
+    except ValueError:
+        await websocket.close(code=1008)
+        return
+
+    settings = get_settings()
+    factory = get_session_factory()
+    async with factory() as db:
+        actor = await resolve_ws_actor(websocket, db, settings)
+        if actor is None:
+            await websocket.close(code=1008)
+            return
+        try:
+            owned_job = await JobCoordinator().get_owned_job(
+                db,
+                parsed_job_id,
+                user_id=actor.user_id,
+                guest_session_id=actor.guest_session_id,
+            )
+            snapshot = {
+                "job_id": job_id,
+                "status": owned_job.status,
+                "progress": owned_job.progress,
+                "stage_message": owned_job.stage_message,
+                "error_message": owned_job.error_message,
+            }
+        except OfficeHubError:
+            await websocket.close(code=1008)
+            return
+
     await progress_hub.subscribe(job_id, websocket)
     try:
+        await websocket.send_json(snapshot)
         while True:
             await websocket.receive_text()
     except WebSocketDisconnect:

@@ -1,10 +1,11 @@
 import { useEffect, lazy, Suspense } from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Toaster } from 'sonner';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { AppShell } from '@/layouts/AppShell';
-import { useAuthStore } from '@/stores/useAuthStore';
+import { setOnAuthFailure } from '@/services/api';
+import { setOnLogout, useAuthStore } from '@/stores/useAuthStore';
 import { useThemeStore } from '@/stores/useThemeStore';
 import { useWorkspaceStore } from '@/stores/useWorkspaceStore';
 import { Skeleton } from '@/components/ui/Primitives';
@@ -34,9 +35,24 @@ const queryClient = new QueryClient({
 
 function BootstrapWrapper({ children }: { children: React.ReactNode }) {
   const initializeAuth = useAuthStore((s) => s.initialize);
+  const clearAuthState = useAuthStore((s) => s.clearAuthState);
   const authenticated = useAuthStore((s) => s.authenticated);
   const applyTheme = useThemeStore((s) => s.applyTheme);
   const syncFavorites = useWorkspaceStore((s) => s.syncFavoritesFromServer);
+
+  useEffect(() => {
+    setOnAuthFailure(() => {
+      clearAuthState();
+      queryClient.clear();
+    });
+    setOnLogout(() => {
+      queryClient.clear();
+    });
+    return () => {
+      setOnAuthFailure(null);
+      setOnLogout(null);
+    };
+  }, [clearAuthState]);
 
   useEffect(() => {
     applyTheme();
@@ -50,41 +66,52 @@ function BootstrapWrapper({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }
 
+function RoutedErrorShell() {
+  const location = useLocation();
+  return (
+    <ErrorBoundary resetKey={location.pathname}>
+      <AppShell>
+        <ErrorBoundary resetKey={`${location.pathname}${location.search}`}>
+          <Suspense
+            fallback={
+              <div className="mx-auto max-w-5xl space-y-4">
+                <Skeleton className="h-12 w-72" />
+                <Skeleton className="h-64" />
+              </div>
+            }
+          >
+            <Routes>
+              <Route path="/" element={<Navigate to="/dashboard" replace />} />
+              <Route path="/dashboard" element={<DashboardPage />} />
+              <Route path="/tools" element={<CategoryHubPage />} />
+              <Route path="/category/:category" element={<CategoryHubPage />} />
+              <Route path="/tools/:slug" element={<ToolRouterPage />} />
+              <Route path="/auth" element={<AuthPage />} />
+              <Route path="/verify-email" element={<AuthPage />} />
+              <Route path="/reset-password" element={<AuthPage />} />
+              <Route path="/settings" element={<SettingsPage />} />
+              <Route path="/recent-files" element={<RecentFilesPage />} />
+              <Route path="/favorites" element={<FavoritesPage />} />
+              <Route path="/share/:token" element={<SharePage />} />
+              <Route path="/workspace" element={<WorkspacePage />} />
+              <Route path="/workflows" element={<WorkspacePage initialTab="workflows" />} />
+              <Route path="/admin" element={<AdminPage />} />
+              <Route path="*" element={<Navigate to="/dashboard" replace />} />
+            </Routes>
+          </Suspense>
+        </ErrorBoundary>
+      </AppShell>
+    </ErrorBoundary>
+  );
+}
+
 export function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
         <BootstrapWrapper>
           <Toaster richColors position="top-right" />
-          <AppShell>
-            <ErrorBoundary>
-              <Suspense
-                fallback={
-                  <div className="mx-auto max-w-5xl space-y-4">
-                    <Skeleton className="h-12 w-72" />
-                    <Skeleton className="h-64" />
-                  </div>
-                }
-              >
-                <Routes>
-                  <Route path="/" element={<Navigate to="/dashboard" replace />} />
-                  <Route path="/dashboard" element={<DashboardPage />} />
-                  <Route path="/tools" element={<CategoryHubPage />} />
-                  <Route path="/category/:category" element={<CategoryHubPage />} />
-                  <Route path="/tools/:slug" element={<ToolRouterPage />} />
-                  <Route path="/auth" element={<AuthPage />} />
-                  <Route path="/settings" element={<SettingsPage />} />
-                  <Route path="/recent-files" element={<RecentFilesPage />} />
-                  <Route path="/favorites" element={<FavoritesPage />} />
-                  <Route path="/share/:token" element={<SharePage />} />
-                  <Route path="/workspace" element={<WorkspacePage />} />
-                  <Route path="/workflows" element={<WorkspacePage initialTab="workflows" />} />
-                  <Route path="/admin" element={<AdminPage />} />
-                  <Route path="*" element={<Navigate to="/dashboard" replace />} />
-                </Routes>
-              </Suspense>
-            </ErrorBoundary>
-          </AppShell>
+          <RoutedErrorShell />
         </BootstrapWrapper>
       </BrowserRouter>
     </QueryClientProvider>

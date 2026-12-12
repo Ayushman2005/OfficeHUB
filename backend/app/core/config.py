@@ -7,7 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -165,6 +165,25 @@ class Settings(BaseSettings):
         if isinstance(v, list):
             return [str(item) for item in v]
         return ["http://localhost:5173"]
+
+    @model_validator(mode="after")
+    def _validate_production_secrets(self) -> Settings:
+        if self.APP_ENV in {"staging", "production"}:
+            dev_defaults = {
+                "dev-secret-key-change-before-production-deployment-64chars",
+                "dev-access-secret-change-before-production-deployment-64c",
+                "dev-refresh-secret-change-before-production-deployment-64",
+            }
+            if (
+                self.SECRET_KEY in dev_defaults
+                or self.JWT_ACCESS_SECRET in dev_defaults
+                or self.JWT_REFRESH_SECRET in dev_defaults
+                or min(len(self.SECRET_KEY), len(self.JWT_ACCESS_SECRET), len(self.JWT_REFRESH_SECRET)) < 32
+            ):
+                raise ValueError("Production/staging environments require strong custom SECRET_KEY and JWT secrets (>= 32 chars).")
+            if self.BOOTSTRAP_ADMIN_PASSWORD == "AdminChangeMe123!":
+                raise ValueError("BOOTSTRAP_ADMIN_PASSWORD must be changed from default in staging/production.")
+        return self
 
     @property
     def is_sqlite(self) -> bool:

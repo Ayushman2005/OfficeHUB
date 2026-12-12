@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import io
 import math
+import re
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +26,16 @@ from app.engines.common import ProgressCb, pil_to_bytes, run_ocr_on_image
 
 pillow_heif.register_heif_opener()
 
+MAX_PIXELS = 25_000_000
+Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+
 _REMBG_SESSION: Any = None
+_REMBG_LOCK = threading.Lock()
+_SVG_ENTITY_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", flags=re.IGNORECASE)
+_SVG_EXT_HREF_RE = re.compile(
+    r"""((?:xlink:)?href\s*=\s*["'])(?!#)[^"']*(["'])""",
+    flags=re.IGNORECASE,
+)
 
 FORMAT_MIME = {
     "JPEG": ("jpg", "image/jpeg"),
@@ -51,20 +63,31 @@ def _open_image_any(path: Path, scale: float = 2.0) -> Image.Image:
     ext = path.suffix.lower()
     try:
         if ext == ".svg":
-            drawing = svg2rlg(str(path))
+            svg_text = path.read_text(encoding="utf-8", errors="replace")
+            if _SVG_ENTITY_RE.search(svg_text):
+                raise ValidationError("SVG DOCTYPE and external entity declarations are not permitted.")
+            safe_svg = _SVG_EXT_HREF_RE.sub(r"\1\2", svg_text)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                safe_svg_path = Path(tmpdir) / "safe.svg"
+                safe_svg_path.write_text(safe_svg, encoding="utf-8")
+                drawing = svg2rlg(str(safe_svg_path))
             if drawing is None:
                 raise CorruptedFileError("Could not parse SVG file.")
             pdf_bytes = renderPDF.drawToString(drawing)
             doc = fitz.open(stream=pdf_bytes, filetype="pdf")
             try:
+                rect = doc[0].rect
+                if (rect.width * scale) * (rect.height * scale) > MAX_PIXELS:
+                    raise ValidationError("Rendered SVG dimensions exceed maximum pixel limit.")
                 pix = doc[0].get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=True)
                 return Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
             finally:
                 doc.close()
-        img = Image.open(path)
-        img.load()
-        return ImageOps.exif_transpose(img)
-    except CorruptedFileError:
+        with Image.open(path) as img:
+            img.load()
+            transposed = ImageOps.exif_transpose(img)
+            return transposed.copy() if transposed is img else transposed
+    except (CorruptedFileError, ValidationError):
         raise
     except Exception as exc:
         raise CorruptedFileError(f"Could not decode image '{path.name}'.") from exc
@@ -96,8 +119,11 @@ def convert_images(inputs: list[Path], params: dict[str, Any], progress: Progres
     pil_fmt = EXT_TO_PIL.get(target)
     if not pil_fmt:
         raise ValidationError(f"Unsupported target image format '{target}'.")
-    quality = max(10, min(100, int(params.get("quality", 90))))
-    svg_scale = max(1.0, min(6.0, float(params.get("svg_scale", 2.0))))
+    try:
+        quality = max(10, min(100, int(params.get("quality", 90))))
+        svg_scale = max(1.0, min(6.0, float(params.get("svg_scale", 2.0))))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Invalid image conversion quality or SVG scale.") from exc
     ext, mime = FORMAT_MIME[pil_fmt]
 
     outputs: list[dict[str, Any]] = []
@@ -121,21 +147,27 @@ def convert_images(inputs: list[Path], params: dict[str, Any], progress: Progres
 def crop_image(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
     img = _open_image_any(inputs[0])
     w, h = img.size
-    x = max(0, int(params.get("x", 0)))
-    y = max(0, int(params.get("y", 0)))
-    cw = int(params.get("width", w - x))
-    ch = int(params.get("height", h - y))
-    x2 = min(w, x + max(1, cw))
-    y2 = min(h, y + max(1, ch))
+    try:
+        x = max(0, int(params.get("x", 0)))
+        y = max(0, int(params.get("y", 0)))
+        cw = int(params.get("width", w - x))
+        ch = int(params.get("height", h - y))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Crop coordinates and dimensions must be integers.") from exc
+    if cw <= 0 or ch <= 0 or x >= w or y >= h:
+        raise ValidationError("Invalid crop coordinates.")
+    x2 = min(w, x + cw)
+    y2 = min(h, y + ch)
     if x2 <= x or y2 <= y:
         raise ValidationError("Invalid crop coordinates.")
     progress(60, "Cropping image")
     cropped = img.crop((x, y, x2, y2))
     out_fmt = "PNG" if "A" in cropped.mode else "JPEG"
+    ready = _prepare_for_format(cropped, out_fmt)
     ext, mime = FORMAT_MIME[out_fmt]
     return {
-        "outputs": [{"data": pil_to_bytes(cropped, out_fmt, quality=92), "filename": f"{inputs[0].stem}_cropped.{ext}", "mime_type": mime}],
-        "metadata": {"width": cropped.width, "height": cropped.height},
+        "outputs": [{"data": pil_to_bytes(ready, out_fmt, quality=92), "filename": f"{inputs[0].stem}_cropped.{ext}", "mime_type": mime}],
+        "metadata": {"width": ready.width, "height": ready.height},
         "engine_used": "pillow",
     }
 
@@ -149,29 +181,42 @@ def resize_image(inputs: list[Path], params: dict[str, Any], progress: ProgressC
         progress(int(15 + (idx / max(1, len(inputs))) * 80), f"Resizing {p.name}")
         img = _open_image_any(p)
         orig_w, orig_h = img.size
-        if percent is not None and str(percent).strip():
-            scale = max(0.05, min(5.0, float(percent) / 100.0))
-            nw, nh = max(1, int(orig_w * scale)), max(1, int(orig_h * scale))
-        else:
-            req_w = int(params.get("width", orig_w))
-            req_h = int(params.get("height", orig_h))
-            if keep_aspect:
-                ratio = min(req_w / orig_w, req_h / orig_h)
-                nw, nh = max(1, int(orig_w * ratio)), max(1, int(orig_h * ratio))
+        try:
+            if percent is not None and str(percent).strip():
+                scale = max(0.05, min(5.0, float(percent) / 100.0))
+                nw, nh = max(1, int(orig_w * scale)), max(1, int(orig_h * scale))
             else:
-                nw, nh = max(1, req_w), max(1, req_h)
+                req_w = int(params.get("width", orig_w))
+                req_h = int(params.get("height", orig_h))
+                if req_w <= 0 or req_h <= 0:
+                    raise ValidationError("Target width and height must be positive integers.")
+                if keep_aspect:
+                    ratio = min(req_w / orig_w, req_h / orig_h)
+                    nw, nh = max(1, int(orig_w * ratio)), max(1, int(orig_h * ratio))
+                else:
+                    nw, nh = req_w, req_h
+        except ValidationError:
+            raise
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("Resize dimensions must be numeric.") from exc
 
+        if nw * nh > MAX_PIXELS:
+            raise ValidationError("Target dimensions exceed maximum 25 MP resolution limit.")
         resized = img.resize((nw, nh), Image.Resampling.LANCZOS)
         out_fmt = "PNG" if "A" in resized.mode else "JPEG"
+        ready = _prepare_for_format(resized, out_fmt)
         ext, mime = FORMAT_MIME[out_fmt]
         outputs.append(
-            {"data": pil_to_bytes(resized, out_fmt, quality=92), "filename": f"{p.stem}_{nw}x{nh}.{ext}", "mime_type": mime}
+            {"data": pil_to_bytes(ready, out_fmt, quality=92), "filename": f"{p.stem}_{nw}x{nh}.{ext}", "mime_type": mime}
         )
     return {"outputs": outputs, "metadata": {"resized_count": len(outputs)}, "engine_used": "pillow"}
 
 
 def rotate_flip_image(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
-    angle = float(params.get("angle", 0))
+    try:
+        angle = float(params.get("angle", 0))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Rotation angle must be a valid number.") from exc
     flip_h = bool(params.get("flip_horizontal", False))
     flip_v = bool(params.get("flip_vertical", False))
     outputs: list[dict[str, Any]] = []
@@ -186,17 +231,21 @@ def rotate_flip_image(inputs: list[Path], params: dict[str, Any], progress: Prog
         if angle % 360 != 0:
             img = img.rotate(-angle, expand=True, resample=Image.Resampling.BICUBIC)
         out_fmt = "PNG" if "A" in img.mode else "JPEG"
+        ready = _prepare_for_format(img, out_fmt)
         ext, mime = FORMAT_MIME[out_fmt]
-        outputs.append({"data": pil_to_bytes(img, out_fmt, quality=92), "filename": f"{p.stem}_transformed.{ext}", "mime_type": mime})
+        outputs.append({"data": pil_to_bytes(ready, out_fmt, quality=92), "filename": f"{p.stem}_transformed.{ext}", "mime_type": mime})
     return {"outputs": outputs, "metadata": {"angle": angle, "flip_horizontal": flip_h, "flip_vertical": flip_v}, "engine_used": "pillow"}
 
 
 def adjust_image(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
-    brightness = float(params.get("brightness", 1.0))
-    contrast = float(params.get("contrast", 1.0))
-    saturation = float(params.get("saturation", 1.0))
-    blur = float(params.get("blur", 0.0))
-    sharpen = float(params.get("sharpen", 1.0))
+    try:
+        brightness = float(params.get("brightness", 1.0))
+        contrast = float(params.get("contrast", 1.0))
+        saturation = float(params.get("saturation", 1.0))
+        blur = max(0.0, float(params.get("blur", 0.0)))
+        sharpen = float(params.get("sharpen", 1.0))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Image adjustment sliders must be valid numbers.") from exc
     flt = str(params.get("filter", "none")).lower()
 
     progress(40, "Applying image adjustments and filters")
@@ -255,8 +304,11 @@ def adjust_image(inputs: list[Path], params: dict[str, Any], progress: ProgressC
 
 def watermark_image(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
     text = str(params.get("text", "OfficeHub")).strip() or "OfficeHub"
-    opacity = max(10, min(255, int(float(params.get("opacity", 0.5)) * 255)))
-    font_size = max(12, min(140, int(params.get("font_size", 36))))
+    try:
+        opacity = max(10, min(255, int(float(params.get("opacity", 0.5)) * 255)))
+        font_size = max(12, min(140, int(params.get("font_size", 36))))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Invalid watermark opacity or font size.") from exc
     color = _hex_to_rgb(str(params.get("color", "#FFFFFF")))
     position = str(params.get("position", "bottom-right"))
 
@@ -294,7 +346,10 @@ def watermark_image(inputs: list[Path], params: dict[str, Any], progress: Progre
 
 
 def round_corners_image(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
-    radius = max(4, min(500, int(params.get("radius", 36))))
+    try:
+        radius = max(4, min(500, int(params.get("radius", 36))))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Corner radius must be an integer.") from exc
     progress(50, "Applying rounded corner mask")
     img = _open_image_any(inputs[0]).convert("RGBA")
     mask = Image.new("L", img.size, 0)
@@ -315,7 +370,9 @@ def remove_background(inputs: list[Path], params: dict[str, Any], progress: Prog
     from rembg import new_session, remove
 
     if _REMBG_SESSION is None:
-        _REMBG_SESSION = new_session("u2net")
+        with _REMBG_LOCK:
+            if _REMBG_SESSION is None:
+                _REMBG_SESSION = new_session("u2net")
 
     img = _open_image_any(inputs[0]).convert("RGBA")
     progress(55, "Removing image background")
@@ -339,10 +396,20 @@ def remove_background(inputs: list[Path], params: dict[str, Any], progress: Prog
 
 
 def compress_images(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
-    quality = max(10, min(95, int(params.get("quality", 75))))
+    try:
+        quality = max(10, min(95, int(params.get("quality", 75))))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Compression quality must be an integer.") from exc
     target_fmt = str(params.get("target_format", "keep")).lower()
     target_kb = params.get("target_size_kb")
-    target_bytes = int(target_kb) * 1024 if target_kb else None
+    target_bytes: int | None = None
+    if target_kb is not None and str(target_kb).strip() != "":
+        try:
+            target_bytes = int(target_kb) * 1024
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("Target size KB must be an integer.") from exc
+        if target_bytes <= 0:
+            raise ValidationError("Target size KB must be greater than zero.")
 
     outputs: list[dict[str, Any]] = []
     for idx, p in enumerate(inputs):
@@ -376,7 +443,7 @@ def compress_images(inputs: list[Path], params: dict[str, Any], progress: Progre
                 best_data = pil_to_bytes(cur, pil_fmt, quality=65, optimize=True)
             data = best_data
         elif pil_fmt == "PNG":
-            quant = ready.quantize(colors=256) if "A" not in ready.mode else ready
+            quant = ready.quantize(colors=256) if ("A" not in ready.mode and ready.mode not in ("P", "1")) else ready
             data = pil_to_bytes(quant, "PNG", optimize=True)
         else:
             data = pil_to_bytes(ready, pil_fmt, quality=quality, optimize=True)
@@ -394,31 +461,37 @@ def inspect_and_strip_exif(inputs: list[Path], params: dict[str, Any], progress:
 
     for idx, p in enumerate(inputs):
         progress(int(15 + (idx / max(1, len(inputs))) * 80), f"Inspecting EXIF on {p.name}")
-        raw_img = Image.open(p)
-        exif_dict: dict[str, str] = {}
         try:
-            raw_exif = raw_img.getexif()
-            for tag_id, val in raw_exif.items():
-                tag_name = ExifTags.TAGS.get(tag_id, str(tag_id))
-                exif_dict[str(tag_name)] = str(val)[:200]
-        except Exception:
-            pass
-        all_exif.append({"filename": p.name, "width": raw_img.width, "height": raw_img.height, "mode": raw_img.mode, "exif": exif_dict})
+            with Image.open(p) as raw_img:
+                raw_img.load()
+                exif_dict: dict[str, str] = {}
+                try:
+                    raw_exif = raw_img.getexif()
+                    for tag_id, val in raw_exif.items():
+                        tag_name = ExifTags.TAGS.get(tag_id, str(tag_id))
+                        exif_dict[str(tag_name)] = str(val)[:200]
+                except Exception:
+                    pass
+                all_exif.append({"filename": p.name, "width": raw_img.width, "height": raw_img.height, "mode": raw_img.mode, "exif": exif_dict})
 
-        if strip:
-            clean = ImageOps.exif_transpose(raw_img)
-            clean_copy = Image.new(clean.mode, clean.size)
-            pixels = list(clean.get_flattened_data()) if hasattr(clean, "get_flattened_data") else list(clean.getdata())
-            clean_copy.putdata(pixels)
-            out_fmt = "PNG" if "A" in clean_copy.mode else "JPEG"
-            ext, mime = FORMAT_MIME[out_fmt]
-            outputs.append(
-                {
-                    "data": pil_to_bytes(clean_copy, out_fmt, quality=94),
-                    "filename": f"{p.stem}_no_exif.{ext}",
-                    "mime_type": mime,
-                }
-            )
+                if strip:
+                    transposed = ImageOps.exif_transpose(raw_img)
+                    clean = transposed.copy() if transposed is raw_img else transposed
+                    clean_copy = Image.frombytes(clean.mode, clean.size, clean.tobytes())
+                    if clean.mode == "P" and clean.getpalette():
+                        clean_copy.putpalette(clean.getpalette())
+                    out_fmt = "PNG" if "A" in clean_copy.mode else "JPEG"
+                    ready = _prepare_for_format(clean_copy, out_fmt)
+                    ext, mime = FORMAT_MIME[out_fmt]
+                    outputs.append(
+                        {
+                            "data": pil_to_bytes(ready, out_fmt, quality=94),
+                            "filename": f"{p.stem}_no_exif.{ext}",
+                            "mime_type": mime,
+                        }
+                    )
+        except Exception as exc:
+            raise CorruptedFileError(f"Could not decode image '{p.name}'.") from exc
 
     return {"outputs": outputs, "metadata": {"files": all_exif, "stripped": strip}, "engine_used": "pillow"}
 
@@ -462,14 +535,24 @@ def generate_qr(_inputs: list[Path], params: dict[str, Any], progress: ProgressC
     data = str(params.get("data", "")).strip()
     if not data:
         raise ValidationError("Provide text or a URL to encode as a QR code.")
-    fill_color = str(params.get("fill_color", "#000000"))
-    back_color = str(params.get("back_color", "#FFFFFF"))
-    box_size = max(4, min(24, int(params.get("box_size", 10))))
+    if len(data) > 2953:
+        raise ValidationError("QR code content cannot exceed 2953 characters.")
+    fc = _hex_to_rgb(str(params.get("fill_color", "#000000")))
+    bc = _hex_to_rgb(str(params.get("back_color", "#FFFFFF")))
+    fill_color = f"#{fc[0]:02X}{fc[1]:02X}{fc[2]:02X}"
+    back_color = f"#{bc[0]:02X}{bc[1]:02X}{bc[2]:02X}"
+    try:
+        box_size = max(4, min(24, int(params.get("box_size", 10))))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Box size must be an integer.") from exc
 
     progress(50, "Generating QR code matrix")
     qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=box_size, border=4)
     qr.add_data(data)
-    qr.make(fit=True)
+    try:
+        qr.make(fit=True)
+    except Exception as exc:
+        raise ValidationError("Content is too large to encode in a QR code.") from exc
     img = qr.make_image(fill_color=fill_color, back_color=back_color).convert("RGB")
     return {
         "outputs": [{"data": pil_to_bytes(img, "PNG"), "filename": "qrcode.png", "mime_type": "image/png"}],
@@ -536,7 +619,10 @@ def ocr_image(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) 
 
 
 def extract_color_palette(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
-    num_colors = max(3, min(12, int(params.get("count", 6))))
+    try:
+        num_colors = max(3, min(12, int(params.get("count", 6))))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Color count must be an integer.") from exc
     progress(45, "Extracting dominant color swatches")
     img = _open_image_any(inputs[0]).convert("RGB")
     thumb = img.copy()
@@ -548,7 +634,10 @@ def extract_color_palette(inputs: list[Path], params: dict[str, Any], progress: 
 
     swatches: list[dict[str, Any]] = []
     for cnt, color_idx in counts[:num_colors]:
-        r, g, b = palette[color_idx * 3 : color_idx * 3 + 3]
+        base_idx = color_idx * 3
+        if base_idx + 3 > len(palette):
+            continue
+        r, g, b = palette[base_idx : base_idx + 3]
         swatches.append(
             {
                 "hex": f"#{r:02X}{g:02X}{b:02X}",
@@ -574,9 +663,14 @@ def extract_color_palette(inputs: list[Path], params: dict[str, Any], progress: 
 def create_collage(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
     if len(inputs) < 2:
         raise ValidationError("Upload at least 2 images to create a collage.")
-    cols = max(1, min(6, int(params.get("columns", math.ceil(math.sqrt(len(inputs)))))))
-    gap = max(0, min(60, int(params.get("gap", 16))))
-    cell_size = max(150, min(800, int(params.get("cell_size", 400))))
+    if len(inputs) > 36:
+        raise ValidationError("Collage supports at most 36 images at once.")
+    try:
+        cols = max(1, min(6, int(params.get("columns", math.ceil(math.sqrt(len(inputs)))))))
+        gap = max(0, min(60, int(params.get("gap", 16))))
+        cell_size = max(150, min(800, int(params.get("cell_size", 400))))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Collage grid dimensions must be integers.") from exc
     bg_rgb = _hex_to_rgb(str(params.get("bg_color", "#FFFFFF")))
 
     rows = math.ceil(len(inputs) / cols)
@@ -601,14 +695,17 @@ def create_collage(inputs: list[Path], params: dict[str, Any], progress: Progres
 
 
 def remove_signature_background(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
-    threshold_bias = int(params.get("sensitivity", 15))
+    try:
+        threshold_bias = max(4, min(60, int(params.get("sensitivity", 15))))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Sensitivity must be an integer.") from exc
     progress(45, "Extracting transparent handwritten signature")
     img = _open_image_any(inputs[0]).convert("RGB")
     bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (3, 3), 0)
     mask = cv2.adaptiveThreshold(
-        blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, max(4, threshold_bias)
+        blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, threshold_bias
     )
     rgba = cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA)
     rgba[:, :, 3] = mask
@@ -621,11 +718,16 @@ def remove_signature_background(inputs: list[Path], params: dict[str, Any], prog
 
 
 def enhance_image_resolution(inputs: list[Path], params: dict[str, Any], progress: ProgressCb) -> dict[str, Any]:
-    scale = max(2, min(4, int(params.get("scale", 2))))
+    try:
+        scale = max(2, min(4, int(params.get("scale", 2))))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Scale factor must be an integer between 2 and 4.") from exc
     denoise = bool(params.get("denoise", True))
 
     progress(35, f"Upscaling {scale}x and sharpening details")
     img = _open_image_any(inputs[0]).convert("RGB")
+    if (img.width * scale) * (img.height * scale) > 16_000_000:
+        raise ValidationError("Upscaled dimensions would exceed maximum 16 MP limit; lower the scale factor or resize first.")
     bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
     if denoise:
         bgr = cv2.fastNlMeansDenoisingColored(bgr, None, 5, 5, 7, 21)

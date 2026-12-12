@@ -7,12 +7,12 @@ import inspect
 import shutil
 import smtplib
 import uuid
-from datetime import timedelta
+from datetime import timedelta, timezone
 from email.message import EmailMessage
 
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
@@ -30,6 +30,8 @@ from app.core.security import (
     verify_password,
 )
 from app.models.admin import AuditLog
+from app.models.ai import AIConversation, DocumentChunk
+from app.models.files import ProcessingJob, SharedLink, UploadedFile
 from app.models.user import User, UserPreferences, UserSession
 from app.services.storage_service import StorageService
 
@@ -51,6 +53,10 @@ def _send_email_if_configured(to_email: str, subject: str, body: str, settings: 
             smtp.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
         smtp.send_message(msg)
     return True
+
+
+async def _send_email_async(to_email: str, subject: str, body: str, settings: Settings) -> bool:
+    return await asyncio.to_thread(_send_email_if_configured, to_email, subject, body, settings)
 
 
 class AuthService:
@@ -116,7 +122,7 @@ class AuthService:
             expires_minutes=1440,
             settings=self.settings,
         )
-        _send_email_if_configured(
+        await _send_email_async(
             normalized_email,
             "Verify your OfficeHub email",
             f"Verify your account at: {self.settings.FRONTEND_URL}/verify-email?token={verify_token}",
@@ -207,7 +213,17 @@ class AuthService:
         else:
             if not user.is_active:
                 raise AuthenticationError("This account has been deactivated.")
+            was_verified = user.email_verified
             user.email_verified = True
+            if not was_verified:
+                # Prevent pre-registration hijack where attacker created unverified local password first
+                user.password_hash = None
+                user.auth_provider = auth_provider
+                existing_sessions = (
+                    await db.execute(select(UserSession).where(UserSession.user_id == user.id))
+                ).scalars().all()
+                for sess in existing_sessions:
+                    sess.revoked = True
             if not user.oauth_sub:
                 user.oauth_sub = oauth_sub
             if avatar_url and not user.avatar_url:
@@ -296,15 +312,21 @@ class AuthService:
         ip_address: str = "0.0.0.0",
     ) -> tuple[User, str, str]:
         """Verify and rotate refresh token on an active session."""
-        payload = decode_refresh_token(raw_refresh_token, self.settings)
-        session_id = uuid.UUID(str(payload["sid"]))
-        user_id = uuid.UUID(str(payload["sub"]))
+        try:
+            payload = decode_refresh_token(raw_refresh_token, self.settings)
+            session_id = uuid.UUID(str(payload["sid"]))
+            user_id = uuid.UUID(str(payload["sub"]))
+        except (ValueError, KeyError) as exc:
+            raise AuthenticationError("Invalid refresh token payload.") from exc
 
         session = (
             await db.execute(select(UserSession).where(UserSession.id == session_id, UserSession.user_id == user_id))
         ).scalar_one_or_none()
         if not session or session.revoked or session.refresh_token_hash != hash_token(raw_refresh_token):
             raise AuthenticationError("Session is invalid or has been revoked.")
+        expires_at = session.expires_at if session.expires_at.tzinfo else session.expires_at.replace(tzinfo=timezone.utc)
+        if expires_at <= utcnow():
+            raise AuthenticationError("Refresh session has expired.")
 
         user = (await db.execute(select(User).where(User.id == user_id, User.is_active.is_(True)))).scalar_one_or_none()
         if not user:
@@ -334,8 +356,11 @@ class AuthService:
         await db.commit()
 
     async def verify_email(self, db: AsyncSession, token: str) -> User:
-        payload = decode_purpose_token(token, "email_verify", self.settings)
-        user_id = uuid.UUID(str(payload["sub"]))
+        try:
+            payload = decode_purpose_token(token, "email_verify", self.settings)
+            user_id = uuid.UUID(str(payload["sub"]))
+        except (ValueError, KeyError) as exc:
+            raise AuthenticationError("Invalid verification token.") from exc
         user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
         if not user:
             raise NotFoundError("User account not found.")
@@ -355,7 +380,7 @@ class AuthService:
             expires_minutes=30,
             settings=self.settings,
         )
-        _send_email_if_configured(
+        await _send_email_async(
             normalized_email,
             "Reset your OfficeHub password",
             f"Reset your password at: {self.settings.FRONTEND_URL}/reset-password?token={reset_token}",
@@ -364,8 +389,11 @@ class AuthService:
         return reset_token
 
     async def reset_password(self, db: AsyncSession, *, token: str, new_password: str) -> None:
-        payload = decode_purpose_token(token, "password_reset", self.settings)
-        user_id = uuid.UUID(str(payload["sub"]))
+        try:
+            payload = decode_purpose_token(token, "password_reset", self.settings)
+            user_id = uuid.UUID(str(payload["sub"]))
+        except (ValueError, KeyError) as exc:
+            raise AuthenticationError("Invalid password reset token.") from exc
         user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
         if not user:
             raise NotFoundError("User account not found.")
@@ -379,15 +407,29 @@ class AuthService:
     async def change_password(
         self, db: AsyncSession, *, user: User, current_password: str, new_password: str
     ) -> None:
-        if user.password_hash and not verify_password(current_password, user.password_hash):
+        if not user.password_hash:
+            raise ValidationError("Passwordless OAuth accounts must set a password via Reset Password.")
+        if not verify_password(current_password, user.password_hash):
             raise ValidationError("Current password is incorrect.")
         user.password_hash = hash_password(new_password)
+        sessions = (await db.execute(select(UserSession).where(UserSession.user_id == user.id))).scalars().all()
+        for sess in sessions:
+            sess.revoked = True
         await db.commit()
 
     async def delete_account(self, db: AsyncSession, *, user: User) -> None:
+        user_file_ids = (
+            await db.execute(select(UploadedFile.id).where(UploadedFile.user_id == user.id))
+        ).scalars().all()
+        if user_file_ids:
+            await db.execute(delete(DocumentChunk).where(DocumentChunk.file_id.in_(user_file_ids)))
+            await db.execute(delete(SharedLink).where(SharedLink.file_id.in_(user_file_ids)))
+        await db.execute(delete(AIConversation).where(AIConversation.user_id == user.id))
+        await db.execute(delete(ProcessingJob).where(ProcessingJob.user_id == user.id))
+        await db.execute(delete(UploadedFile).where(UploadedFile.user_id == user.id))
         user_storage = StorageService(self.settings).root / "users" / str(user.id)
         if user_storage.exists():
-            shutil.rmtree(user_storage, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, user_storage, ignore_errors=True)
         await db.delete(user)
         await db.commit()
 

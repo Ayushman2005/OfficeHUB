@@ -7,7 +7,7 @@ import asyncio
 from celery import Celery
 
 from app.core.config import get_settings
-from app.core.database import get_session_factory, init_engine
+from app.core.database import dispose_engine, get_session_factory, init_engine
 from app.services.storage_service import StorageService
 
 settings = get_settings()
@@ -42,8 +42,11 @@ def reap_expired_files_task() -> int:
 
     async def _run() -> int:
         init_engine(settings)
-        factory = get_session_factory()
-        async with factory() as db:
-            return await StorageService(settings).cleanup_expired(db)
+        try:
+            factory = get_session_factory()
+            async with factory() as db:
+                return await StorageService(settings).cleanup_expired(db)
+        finally:
+            await dispose_engine()
 
     return asyncio.run(_run())

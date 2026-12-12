@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from typing import Any
 
@@ -47,7 +48,7 @@ async def inspect_spreadsheet_file(
         db, file_id, user_id=actor.user_id, guest_session_id=actor.guest_session_id
     )
     path = storage.resolve_path(rec.stored_path)
-    return spreadsheet_engine.inspect_spreadsheet(path, sheet_name=sheet_name)
+    return await asyncio.to_thread(spreadsheet_engine.inspect_spreadsheet, path, sheet_name=sheet_name)
 
 
 @router.post("/run/{tool_slug}", response_model=ProcessingJobOut)

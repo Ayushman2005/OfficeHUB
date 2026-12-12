@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import io
+import os
+import re
 import subprocess
 import tempfile
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -15,11 +18,14 @@ from PIL import Image
 from pypdf import PdfReader
 
 from app.core.config import _find_soffice, _find_tesseract
-from app.core.exceptions import CorruptedFileError, EncryptedDocumentError, ValidationError
+from app.core.exceptions import CorruptedFileError, EncryptedDocumentError, ProcessingTimeoutError, ValidationError
 
 ProgressCb = Callable[[int, str], None]
 
 _rapid_ocr_instance: Any = None
+_RAPID_OCR_LOCK = threading.Lock()
+_OCR_LANG_RE = re.compile(r"^[A-Za-z0-9_+]{1,32}$")
+_EXT_RE = re.compile(r"^[A-Za-z0-9]{1,12}$")
 
 
 def parse_page_spec(spec: str, total_pages: int) -> list[int]:
@@ -68,7 +74,7 @@ def parse_page_spec(spec: str, total_pages: int) -> list[int]:
 def open_fitz_doc(path: Path, *, allow_encrypted: bool = False) -> fitz.Document:
     """Open a PDF with PyMuPDF and map encryption/corruption errors consistently."""
     try:
-        doc = fitz.open(str(path))
+        doc = fitz.open(str(path), filetype="pdf")
     except Exception as exc:
         raise CorruptedFileError("The PDF file appears corrupted or invalid.") from exc
 
@@ -85,30 +91,67 @@ def open_pypdf_reader(path: Path, *, password: str | None = None) -> PdfReader:
     """Open a PDF with pypdf and surface encrypted/corrupted states cleanly."""
     try:
         reader = PdfReader(str(path))
+        if reader.is_encrypted:
+            if password is None:
+                raise EncryptedDocumentError("This PDF is password-protected. Unlock it first using Unlock PDF.")
+            res = reader.decrypt(password)
+            if res == 0:
+                raise EncryptedDocumentError("Incorrect password provided for encrypted PDF.")
+        if len(reader.pages) == 0:
+            raise CorruptedFileError("The PDF document has zero pages.")
+    except (EncryptedDocumentError, CorruptedFileError):
+        raise
     except Exception as exc:
         raise CorruptedFileError("The PDF file appears corrupted or invalid.") from exc
-
-    if reader.is_encrypted:
-        if password is None:
-            raise EncryptedDocumentError("This PDF is password-protected. Unlock it first using Unlock PDF.")
-        res = reader.decrypt(password)
-        if res == 0:
-            raise EncryptedDocumentError("Incorrect password provided for encrypted PDF.")
     return reader
+
+
+def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Best-effort termination of a subprocess and any child workers."""
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+        else:
+            import signal
+
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.communicate(timeout=5)
+    except Exception:
+        pass
 
 
 def run_soffice_convert(input_path: Path, target_ext: str = "pdf") -> bytes | None:
     """Run LibreOffice headless conversion if soffice binary is installed; otherwise return None."""
+    if not _EXT_RE.fullmatch(target_ext):
+        raise ValidationError(f"Unsupported LibreOffice conversion extension: {target_ext}")
     soffice = _find_soffice()
     if not soffice:
         return None
     with tempfile.TemporaryDirectory() as tmpdir:
         profile_dir = Path(tmpdir) / "lo_profile"
         out_dir = Path(tmpdir) / "out"
+        profile_dir.mkdir(parents=True, exist_ok=True)
         out_dir.mkdir(parents=True, exist_ok=True)
         cmd = [
             soffice,
             "--headless",
+            "--invisible",
+            "--nocrashreport",
+            "--nodefault",
+            "--nofirststartwizard",
+            "--nolockcheck",
+            "--norestore",
             f"-env:UserInstallation={profile_dir.as_uri()}",
             "--convert-to",
             target_ext,
@@ -116,7 +159,26 @@ def run_soffice_convert(input_path: Path, target_ext: str = "pdf") -> bytes | No
             str(out_dir),
             str(input_path),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
+            env = os.environ.copy()
+            env["HOME"] = str(profile_dir)
+            popen_kwargs["env"] = env
+
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        try:
+            proc.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            _terminate_process_tree(proc)
+            return None
+
         if proc.returncode != 0:
             return None
         produced = list(out_dir.glob(f"*.{target_ext}"))
@@ -128,35 +190,66 @@ def run_soffice_convert(input_path: Path, target_ext: str = "pdf") -> bytes | No
 def _get_rapid_ocr():
     global _rapid_ocr_instance
     if _rapid_ocr_instance is None:
-        from rapidocr_onnxruntime import RapidOCR
+        with _RAPID_OCR_LOCK:
+            if _rapid_ocr_instance is None:
+                from rapidocr_onnxruntime import RapidOCR
 
-        _rapid_ocr_instance = RapidOCR()
+                _rapid_ocr_instance = RapidOCR()
     return _rapid_ocr_instance
 
 
 def run_ocr_on_image(img: Image.Image, lang: str = "eng") -> tuple[str, list[dict[str, Any]], str]:
     """Extract text and word/line boxes from a PIL Image via Tesseract or RapidOCR fallback."""
+    clean_lang = (lang or "eng").strip() or "eng"
+    if not _OCR_LANG_RE.fullmatch(clean_lang):
+        raise ValidationError("Invalid OCR language parameter.")
+
     tesseract_exe = _find_tesseract()
     if tesseract_exe:
         import pytesseract
 
         pytesseract.pytesseract.tesseract_cmd = tesseract_exe
-        text = pytesseract.image_to_string(img, lang=lang)
-        data = pytesseract.image_to_data(img, lang=lang, output_type=pytesseract.Output.DICT)
+        try:
+            data = pytesseract.image_to_data(
+                img,
+                lang=clean_lang,
+                output_type=pytesseract.Output.DICT,
+                timeout=60,
+            )
+        except RuntimeError as exc:
+            raise ProcessingTimeoutError("OCR processing timed out.") from exc
+
         boxes: list[dict[str, Any]] = []
+        line_words: dict[tuple[int, int, int], list[str]] = {}
+        line_order: list[tuple[int, int, int]] = []
+        blocks = data.get("block_num", [])
+        pars = data.get("par_num", [])
+        lines_nums = data.get("line_num", [])
+
         for idx, word in enumerate(data.get("text", [])):
             w_clean = word.strip()
-            if w_clean:
-                boxes.append(
-                    {
-                        "text": w_clean,
-                        "x": int(data["left"][idx]),
-                        "y": int(data["top"][idx]),
-                        "w": int(data["width"][idx]),
-                        "h": int(data["height"][idx]),
-                    }
-                )
-        return text.strip(), boxes, "tesseract"
+            if not w_clean:
+                continue
+            key = (
+                int(blocks[idx]) if idx < len(blocks) else 0,
+                int(pars[idx]) if idx < len(pars) else 0,
+                int(lines_nums[idx]) if idx < len(lines_nums) else 0,
+            )
+            if key not in line_words:
+                line_words[key] = []
+                line_order.append(key)
+            line_words[key].append(w_clean)
+            boxes.append(
+                {
+                    "text": w_clean,
+                    "x": int(data["left"][idx]),
+                    "y": int(data["top"][idx]),
+                    "w": int(data["width"][idx]),
+                    "h": int(data["height"][idx]),
+                }
+            )
+        text = "\n".join(" ".join(line_words[k]) for k in line_order).strip()
+        return text, boxes, "tesseract"
 
     ocr = _get_rapid_ocr()
     arr = np.array(img.convert("RGB"))
