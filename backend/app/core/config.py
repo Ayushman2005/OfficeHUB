@@ -158,6 +158,18 @@ class Settings(BaseSettings):
     BOOTSTRAP_ADMIN_EMAIL: str = "admin@officehub.dev"
     BOOTSTRAP_ADMIN_PASSWORD: str = "AdminChangeMe123!"
 
+    @field_validator("DATABASE_URL", mode="before")
+    @classmethod
+    def _normalize_database_url(cls, v: object) -> str:
+        url = str(v).strip()
+        if url.startswith("postgres://"):
+            url = "postgresql+asyncpg://" + url[len("postgres://") :]
+        elif url.startswith("postgresql://"):
+            url = "postgresql+asyncpg://" + url[len("postgresql://") :]
+        if "sslmode=require" in url and url.startswith("postgresql+asyncpg://"):
+            url = url.replace("sslmode=require", "ssl=require")
+        return url
+
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
     def parse_cors_origins(cls, v: object) -> list[str]:
@@ -201,7 +213,13 @@ class Settings(BaseSettings):
         if url.startswith("sqlite+aiosqlite"):
             return url.replace("sqlite+aiosqlite", "sqlite", 1)
         if url.startswith("postgresql+asyncpg"):
-            return url.replace("postgresql+asyncpg", "postgresql+psycopg", 1)
+            url = url.replace("postgresql+asyncpg", "postgresql+psycopg", 1)
+        elif url.startswith("postgres://"):
+            url = "postgresql+psycopg://" + url[len("postgres://") :]
+        elif url.startswith("postgresql://"):
+            url = "postgresql+psycopg://" + url[len("postgresql://") :]
+        if "ssl=require" in url and url.startswith("postgresql+psycopg://"):
+            url = url.replace("ssl=require", "sslmode=require")
         return url
 
     @property

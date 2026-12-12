@@ -209,10 +209,23 @@ def set_auth_cookies(
     )
 
 
-def clear_auth_cookies(response: Response) -> None:
+def clear_auth_cookies(response: Response, settings: Settings | None = None) -> None:
     """Clear HTTP-only auth cookies on logout or account deletion."""
-    response.delete_cookie(key=ACCESS_COOKIE_NAME, path="/")
-    response.delete_cookie(key=REFRESH_COOKIE_NAME, path="/api/v1/auth")
+    cfg = settings or get_settings()
+    response.delete_cookie(
+        key=ACCESS_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        secure=cfg.COOKIE_SECURE,
+        samesite=cfg.COOKIE_SAMESITE,
+    )
+    response.delete_cookie(
+        key=REFRESH_COOKIE_NAME,
+        path="/api/v1/auth",
+        httponly=True,
+        secure=cfg.COOKIE_SECURE,
+        samesite=cfg.COOKIE_SAMESITE,
+    )
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):

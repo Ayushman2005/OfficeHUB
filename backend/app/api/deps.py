@@ -108,7 +108,13 @@ async def get_optional_actor(
             user = await resolve_authenticated_user(db, token=token, settings=settings)
             return Actor(user=user, guest_session_id=verified_guest)
         except AuthenticationError:
-            response.delete_cookie(ACCESS_COOKIE_NAME, path="/")
+            response.delete_cookie(
+                ACCESS_COOKIE_NAME,
+                path="/",
+                httponly=True,
+                secure=settings.COOKIE_SECURE,
+                samesite=settings.COOKIE_SAMESITE,
+            )
 
     if not verified_guest:
         signed_guest = sign_guest_session_id(settings=settings)

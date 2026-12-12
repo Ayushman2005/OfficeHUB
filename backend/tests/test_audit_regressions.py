@@ -41,6 +41,11 @@ def test_production_config_rejects_dev_secrets() -> None:
     )
     assert valid.APP_ENV == "production"
 
+    # Render postgres:// and postgresql:// URLs auto-normalize for asyncpg + Alembic psycopg
+    pg = Settings(_env_file=None, DATABASE_URL="postgres://u:p@db.render.com:5432/officehub?sslmode=require")
+    assert pg.DATABASE_URL == "postgresql+asyncpg://u:p@db.render.com:5432/officehub?ssl=require"
+    assert pg.sync_database_url == "postgresql+psycopg://u:p@db.render.com:5432/officehub?sslmode=require"
+
 
 @pytest.mark.asyncio
 async def test_guest_idor_isolation_and_unsigned_token_rejection(client: AsyncClient) -> None:
