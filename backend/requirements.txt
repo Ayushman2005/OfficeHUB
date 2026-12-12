@@ -48,7 +48,7 @@ pillow-heif
 opencv-python-headless
 rembg
 onnxruntime
-msvc-runtime
+msvc-runtime>=14.40; sys_platform == "win32"
 svglib
 qrcode[pil]
 python-barcode[images]
