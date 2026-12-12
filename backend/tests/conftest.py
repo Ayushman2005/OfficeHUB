@@ -34,6 +34,10 @@ async def test_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "GOOGLE_CLIENT_ID",
         "GOOGLE_CLIENT_SECRET",
         "SMTP_HOST",
+        "EMAILJS_SERVICE_ID",
+        "EMAILJS_TEMPLATE_ID",
+        "EMAILJS_PUBLIC_KEY",
+        "EMAILJS_PRIVATE_KEY",
     ):
         monkeypatch.setenv(external_key, "")
 

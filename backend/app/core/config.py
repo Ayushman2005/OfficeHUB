@@ -131,6 +131,12 @@ class Settings(BaseSettings):
     SMTP_PASSWORD: str = ""
     SMTP_FROM_EMAIL: str = "noreply@officehub.local"
 
+    EMAILJS_SERVICE_ID: str = ""
+    EMAILJS_TEMPLATE_ID: str = ""
+    EMAILJS_PUBLIC_KEY: str = ""
+    EMAILJS_PRIVATE_KEY: str = ""
+    EMAILJS_API_URL: str = "https://api.emailjs.com/api/v1.0/email/send"
+
     CLAMAV_ENABLED: bool = False
     CLAMAV_HOST: str = "localhost"
     CLAMAV_PORT: int = 3310
@@ -232,6 +238,14 @@ class Settings(BaseSettings):
     @property
     def smtp_enabled(self) -> bool:
         return bool(self.SMTP_HOST and self.SMTP_FROM_EMAIL)
+
+    @property
+    def emailjs_enabled(self) -> bool:
+        return bool(self.EMAILJS_SERVICE_ID and self.EMAILJS_TEMPLATE_ID and self.EMAILJS_PUBLIC_KEY)
+
+    @property
+    def email_delivery_enabled(self) -> bool:
+        return self.emailjs_enabled or self.smtp_enabled
 
     def configured_ai_providers(self) -> list[str]:
         if not self.AI_MODULE_ENABLED:

@@ -5,10 +5,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import shutil
-import smtplib
 import uuid
 from datetime import timedelta, timezone
-from email.message import EmailMessage
 
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
@@ -33,30 +31,14 @@ from app.models.admin import AuditLog
 from app.models.ai import AIConversation, DocumentChunk
 from app.models.files import ProcessingJob, SharedLink, UploadedFile
 from app.models.user import User, UserPreferences, UserSession
+from app.services.email_service import (
+    render_officehub_email_html,
+    send_email_async,
+    send_sign_in_notification,
+)
 from app.services.storage_service import StorageService
 
 logger = get_logger("officehub.auth")
-
-
-def _send_email_if_configured(to_email: str, subject: str, body: str, settings: Settings) -> bool:
-    """Dispatch transactional email via SMTP when configured; returns False if skipped."""
-    if not settings.smtp_enabled:
-        return False
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = settings.SMTP_FROM_EMAIL
-    msg["To"] = to_email
-    msg.set_content(body)
-    with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=10) as smtp:
-        smtp.starttls()
-        if settings.SMTP_USER:
-            smtp.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
-        smtp.send_message(msg)
-    return True
-
-
-async def _send_email_async(to_email: str, subject: str, body: str, settings: Settings) -> bool:
-    return await asyncio.to_thread(_send_email_if_configured, to_email, subject, body, settings)
 
 
 class AuthService:
@@ -122,11 +104,29 @@ class AuthService:
             expires_minutes=1440,
             settings=self.settings,
         )
-        await _send_email_async(
+        verify_url = f"{self.settings.FRONTEND_URL.rstrip('/')}/verify-email?token={verify_token}"
+        verify_html = render_officehub_email_html(
+            badge="Verify Email",
+            title="Verify your OfficeHub email",
+            greeting=f"Welcome to OfficeHub, {user.full_name}",
+            intro="Confirm your email address to secure your personal workspace, favorites, and processing history.",
+            cta_label="Verify Email Address",
+            cta_url=verify_url,
+            details=[("Account", normalized_email)],
+            frontend_url=self.settings.FRONTEND_URL,
+        )
+        await send_email_async(
             normalized_email,
             "Verify your OfficeHub email",
-            f"Verify your account at: {self.settings.FRONTEND_URL}/verify-email?token={verify_token}",
+            f"Verify your account at: {verify_url}",
             self.settings,
+            html_body=verify_html,
+            template_params={
+                "to_name": user.full_name,
+                "badge": "Verify Email",
+                "title": "Verify your OfficeHub email",
+                "action_url": verify_url,
+            },
         )
 
         access_token, refresh_token = await self._create_session_tokens(
@@ -177,6 +177,15 @@ class AuthService:
         )
         await db.commit()
         await db.refresh(user)
+        await send_sign_in_notification(
+            to_email=user.email,
+            full_name=user.full_name,
+            auth_provider="local",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            signed_in_at=user.last_login_at,
+            settings=self.settings,
+        )
         return user, access_token, refresh_token
 
     async def login_or_create_oauth_user(
@@ -244,6 +253,15 @@ class AuthService:
         )
         await db.commit()
         await db.refresh(user)
+        await send_sign_in_notification(
+            to_email=user.email,
+            full_name=user.full_name,
+            auth_provider=auth_provider,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            signed_in_at=user.last_login_at,
+            settings=self.settings,
+        )
         return user, access_token, refresh_token, is_new
 
     async def authenticate_with_firebase_google(
@@ -380,11 +398,30 @@ class AuthService:
             expires_minutes=30,
             settings=self.settings,
         )
-        await _send_email_async(
+        reset_url = f"{self.settings.FRONTEND_URL.rstrip('/')}/reset-password?token={reset_token}"
+        reset_html = render_officehub_email_html(
+            badge="Password Reset",
+            title="Reset your OfficeHub password",
+            greeting=f"Hello {user.full_name}",
+            intro="We received a request to reset your OfficeHub password. This link expires in 30 minutes.",
+            cta_label="Reset Password",
+            cta_url=reset_url,
+            details=[("Account", normalized_email)],
+            footer_note="If you didn't request a password reset, you can safely ignore this message.",
+            frontend_url=self.settings.FRONTEND_URL,
+        )
+        await send_email_async(
             normalized_email,
             "Reset your OfficeHub password",
-            f"Reset your password at: {self.settings.FRONTEND_URL}/reset-password?token={reset_token}",
+            f"Reset your password at: {reset_url}",
             self.settings,
+            html_body=reset_html,
+            template_params={
+                "to_name": user.full_name,
+                "badge": "Password Reset",
+                "title": "Reset your OfficeHub password",
+                "action_url": reset_url,
+            },
         )
         return reset_token
 
