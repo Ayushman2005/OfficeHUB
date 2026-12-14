@@ -2,15 +2,32 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { CalendarDays, CheckCircle2, Circle, Download, Play, Plus, StickyNote, Trash2, Wallet, Workflow } from 'lucide-react';
+import {
+  CalendarDays,
+  CalendarPlus,
+  CheckCircle2,
+  Circle,
+  Download,
+  HardDrive,
+  Play,
+  Plus,
+  StickyNote,
+  Trash2,
+  Wallet,
+  Workflow,
+} from 'lucide-react';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { useDropzone } from 'react-dropzone';
 import { api, extractApiError } from '@/services/api';
 import { downloadProtectedFile } from '@/utils/download';
 import { useAuthStore } from '@/stores/useAuthStore';
+import { useGoogleWorkspaceStore } from '@/stores/useGoogleWorkspaceStore';
 import { useThemeStore } from '@/stores/useThemeStore';
 import { Button } from '@/components/ui/Button';
 import { Badge, Card } from '@/components/ui/Primitives';
+import { GoogleCalendarPanel } from '@/components/google/GoogleCalendarPanel';
+import { GoogleDriveModal } from '@/components/google/GoogleDriveModal';
+import { GoogleDriveExportButton } from '@/components/google/GoogleDriveExportButton';
 import type { ProcessingJob, UploadedFileItem } from '@/types';
 
 interface TaskRow {
@@ -100,6 +117,8 @@ export function WorkspacePage({ initialTab = 'tasks' }: { initialTab?: 'tasks' |
   const [wfSteps, setWfSteps] = useState<WorkflowStepState[]>(DEFAULT_WORKFLOW_STEPS);
   const [wfFile, setWfFile] = useState<File | null>(null);
   const [wfJob, setWfJob] = useState<ProcessingJob | null>(null);
+  const [wfDriveOpen, setWfDriveOpen] = useState(false);
+  const ensureGoogleConnected = useGoogleWorkspaceStore((s) => s.ensureConnected);
 
   const { data: tasks = [] } = useQuery({
     queryKey: ['productivity', 'tasks'],
@@ -170,6 +189,20 @@ export function WorkspacePage({ initialTab = 'tasks' }: { initialTab?: 'tasks' |
     try {
       await api.patch(`/productivity/tasks/${t.id}`, { status: t.status === 'done' ? 'todo' : 'done' });
       qc.invalidateQueries({ queryKey: ['productivity', 'tasks'] });
+    } catch (err) {
+      toast.error(extractApiError(err));
+    }
+  };
+
+  const syncTaskToGoogleCalendar = async (t: TaskRow) => {
+    try {
+      await ensureGoogleConnected();
+      await api.post(`/google/calendar/sync-task/${t.id}`, {
+        duration_minutes: 60,
+        timezone_offset_minutes: -new Date().getTimezoneOffset(),
+      });
+      qc.invalidateQueries({ queryKey: ['google', 'calendar', 'events'] });
+      toast.success(`Synced "${t.title}" to Google Calendar`);
     } catch (err) {
       toast.error(extractApiError(err));
     }
@@ -328,9 +361,18 @@ export function WorkspacePage({ initialTab = 'tasks' }: { initialTab?: 'tasks' |
                     )}
                     <span className={`truncate ${t.status === 'done' ? 'line-through text-zinc-400' : ''}`}>{t.title}</span>
                   </button>
-                  <div className="flex shrink-0 items-center gap-2 text-xs">
+                  <div className="flex shrink-0 items-center gap-1.5 text-xs">
                     {t.planner_date && <Badge tone="slate">{t.planner_date} {t.planner_slot}</Badge>}
                     <Badge tone={t.priority === 'high' ? 'rose' : 'indigo'}>{t.priority}</Badge>
+                    <button
+                      type="button"
+                      onClick={() => syncTaskToGoogleCalendar(t)}
+                      className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg text-zinc-500 hover:bg-[var(--bg-muted)] hover:text-zinc-950 dark:hover:text-white"
+                      title="Sync task to Google Calendar"
+                      aria-label={`Sync ${t.title} to Google Calendar`}
+                    >
+                      <CalendarPlus className="h-4 w-4" />
+                    </button>
                     <button
                       type="button"
                       onClick={async () => {
@@ -352,19 +394,23 @@ export function WorkspacePage({ initialTab = 'tasks' }: { initialTab?: 'tasks' |
             </ul>
           </Card>
 
-          <Card className="min-w-0 space-y-3">
-            <h2 className="text-sm font-semibold">Daily Schedule ({plannerDate})</h2>
-            <div className="space-y-2 text-xs">
-              {tasks
-                .filter((t) => t.planner_date === plannerDate)
-                .map((t) => (
-                  <div key={t.id} className="rounded-xl bg-[var(--bg-muted)] p-2.5">
-                    <div className="font-semibold text-zinc-950 dark:text-white">{t.planner_slot || 'Anytime'}</div>
-                    <div>{t.title}</div>
-                  </div>
-                ))}
-            </div>
-          </Card>
+          <div className="min-w-0 space-y-5">
+            <Card className="min-w-0 space-y-3">
+              <h2 className="text-sm font-semibold">Daily Schedule ({plannerDate})</h2>
+              <div className="space-y-2 text-xs">
+                {tasks
+                  .filter((t) => t.planner_date === plannerDate)
+                  .map((t) => (
+                    <div key={t.id} className="rounded-xl bg-[var(--bg-muted)] p-2.5">
+                      <div className="font-semibold text-zinc-950 dark:text-white">{t.planner_slot || 'Anytime'}</div>
+                      <div>{t.title}</div>
+                    </div>
+                  ))}
+              </div>
+            </Card>
+
+            <GoogleCalendarPanel />
+          </div>
         </div>
       )}
 
@@ -516,6 +562,19 @@ export function WorkspacePage({ initialTab = 'tasks' }: { initialTab?: 'tasks' |
               <input {...getInputProps()} />
               {wfFile ? `Selected input: ${wfFile.name}` : 'Drop a file here to execute the multi-step workflow'}
             </div>
+            <div className="flex justify-end">
+              <Button type="button" size="sm" variant="secondary" onClick={() => setWfDriveOpen(true)}>
+                <HardDrive className="h-3.5 w-3.5" />
+                Pick Input from Google Drive
+              </Button>
+            </div>
+            <GoogleDriveModal
+              open={wfDriveOpen}
+              onClose={() => setWfDriveOpen(false)}
+              onImportComplete={(imported) => {
+                if (imported[0]) setWfFile(imported[0]);
+              }}
+            />
 
             <div className="space-y-2">
               {wfSteps.map((st, idx) => (
@@ -586,18 +645,25 @@ export function WorkspacePage({ initialTab = 'tasks' }: { initialTab?: 'tasks' |
             </div>
 
             {wfJob?.output_files?.[0] && (
-              <button
-                type="button"
-                onClick={() =>
-                  downloadProtectedFile(
-                    `/jobs/files/${wfJob.output_files[0].id}/download`,
-                    wfJob.output_files[0].original_filename,
-                  ).catch((err) => toast.error(extractApiError(err)))
-                }
-                className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-zinc-950 px-4 py-2 text-xs font-semibold text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
-              >
-                <Download className="h-4 w-4" /> Download Workflow Result ({wfJob.output_files[0].original_filename})
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadProtectedFile(
+                      `/jobs/files/${wfJob.output_files[0].id}/download`,
+                      wfJob.output_files[0].original_filename,
+                    ).catch((err) => toast.error(extractApiError(err)))
+                  }
+                  className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-zinc-950 px-4 py-2 text-xs font-semibold text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
+                >
+                  <Download className="h-4 w-4" /> Download Workflow Result ({wfJob.output_files[0].original_filename})
+                </button>
+                <GoogleDriveExportButton
+                  fileId={wfJob.output_files[0].id}
+                  filename={wfJob.output_files[0].original_filename}
+                  size="md"
+                />
+              </div>
             )}
           </Card>
 

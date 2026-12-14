@@ -8,6 +8,8 @@ import { DocumentToolStudio } from '@/features/document/DocumentToolStudio';
 import { PageReorderGrid } from '@/features/pdf/PdfViewerPanel';
 import { AuthPage } from '@/pages/AuthPage';
 import { GlobalLoadingIndicator, LoadingScreen } from '@/components/ui/LoadingScreen';
+import { GoogleCalendarPanel } from '@/components/google/GoogleCalendarPanel';
+import { GoogleDriveModal } from '@/components/google/GoogleDriveModal';
 import { useLoadingStore } from '@/stores/useLoadingStore';
 import type { ToolDefinition } from '@/types';
 
@@ -140,5 +142,18 @@ describe('Audit regression tests', () => {
     });
     expect(screen.queryByText('Syncing workspace...')).toBeNull();
     vi.useRealTimers();
+  });
+
+  it('renders GoogleCalendarPanel and GoogleDriveModal connect controls cleanly', () => {
+    const qc = new QueryClient();
+    render(
+      <QueryClientProvider client={qc}>
+        <GoogleCalendarPanel compact />
+        <GoogleDriveModal open onClose={() => {}} onImportComplete={() => {}} />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByText('Google Calendar')).toBeInTheDocument();
+    expect(screen.getByText('Connect Google Calendar & Drive')).toBeInTheDocument();
+    expect(screen.getByText('Import from Google Drive')).toBeInTheDocument();
   });
 });

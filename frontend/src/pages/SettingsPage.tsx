@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { Trash2 } from 'lucide-react';
+import { Calendar, HardDrive, Trash2 } from 'lucide-react';
 import { api, extractApiError } from '@/services/api';
 import { useAuthStore } from '@/stores/useAuthStore';
+import { useGoogleWorkspaceStore } from '@/stores/useGoogleWorkspaceStore';
 import { useThemeStore, type ThemeMode } from '@/stores/useThemeStore';
 import { Button } from '@/components/ui/Button';
 import { Badge, Card } from '@/components/ui/Primitives';
@@ -19,6 +20,13 @@ interface SessionRow {
 export function SettingsPage() {
   const { user, authenticated, setUser, logout } = useAuthStore();
   const { mode, setMode } = useThemeStore();
+  const gAccessToken = useGoogleWorkspaceStore((s) => s.accessToken);
+  const gExpiresAt = useGoogleWorkspaceStore((s) => s.expiresAt);
+  const gEmail = useGoogleWorkspaceStore((s) => s.email);
+  const gConnecting = useGoogleWorkspaceStore((s) => s.connecting);
+  const gConnect = useGoogleWorkspaceStore((s) => s.connect);
+  const gDisconnect = useGoogleWorkspaceStore((s) => s.disconnect);
+  const gConnected = Boolean(gAccessToken && gExpiresAt > Date.now() + 15_000);
   const qc = useQueryClient();
 
   const [fullName, setFullName] = useState(user?.full_name || '');
@@ -140,6 +148,45 @@ export function SettingsPage() {
               Save Retention
             </Button>
           </div>
+        )}
+      </Card>
+
+      <Card className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold">Google Drive &amp; Google Calendar</h2>
+            <p className="text-xs text-zinc-500">
+              Import files from Google Drive into any tool, export processed outputs back to Drive, and sync tasks with Google Calendar.
+            </p>
+          </div>
+          <Badge tone={gConnected ? 'solid' : 'default'}>
+            {gConnected ? 'Connected' : 'Not Connected'}
+          </Badge>
+        </div>
+
+        {gConnected ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--bg-muted)] px-3.5 py-2.5 text-xs">
+            <div className="flex items-center gap-2">
+              <HardDrive className="h-4 w-4" />
+              <Calendar className="h-4 w-4" />
+              <span>Connected as <strong>{gEmail || 'Google Account'}</strong></span>
+            </div>
+            <Button size="sm" variant="secondary" onClick={gDisconnect}>
+              Disconnect Google
+            </Button>
+          </div>
+        ) : (
+          <Button
+            size="sm"
+            loading={gConnecting}
+            onClick={() =>
+              gConnect()
+                .then(() => toast.success('Google Drive & Calendar connected'))
+                .catch((err) => toast.error(extractApiError(err)))
+            }
+          >
+            Connect Google Drive &amp; Calendar
+          </Button>
         )}
       </Card>
 

@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Download,
   File as FileIcon,
+  HardDrive,
   Info,
   Play,
   RotateCcw,
@@ -28,6 +29,8 @@ import { formatBytes, formatDurationMs } from '@/utils/format';
 import { Badge, Card, ProgressBar } from './ui/Primitives';
 import { Button } from './ui/Button';
 import { OfficeHubSpinner } from './ui/LoadingScreen';
+import { GoogleDriveModal } from './google/GoogleDriveModal';
+import { GoogleDriveExportButton } from './google/GoogleDriveExportButton';
 
 interface ToolWorkspaceProps {
   tool: ToolDefinition;
@@ -64,6 +67,7 @@ export function ToolWorkspace({
   const toggleFavorite = useWorkspaceStore((s) => s.toggleFavorite);
   const recordToolVisit = useWorkspaceStore((s) => s.recordToolVisit);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [driveOpen, setDriveOpen] = useState(false);
 
   useEffect(() => {
     recordToolVisit(tool.slug);
@@ -195,6 +199,26 @@ export function ToolWorkspace({
               {' · '}Max {tool.max_file_size_mb} MB
             </p>
           </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] text-zinc-500">Or pull directly from cloud storage:</span>
+            <Button type="button" size="sm" variant="secondary" onClick={() => setDriveOpen(true)}>
+              <HardDrive className="h-3.5 w-3.5" />
+              Import from Google Drive
+            </Button>
+          </div>
+
+          <GoogleDriveModal
+            open={driveOpen}
+            onClose={() => setDriveOpen(false)}
+            multiple={tool.supports_batch}
+            acceptedExtensions={tool.accepted_extensions}
+            onImportComplete={(imported) => {
+              if (!imported.length) return;
+              setValidationError(null);
+              setFiles(tool.supports_batch ? [...files, ...imported] : [imported[0]]);
+            }}
+          />
 
           {validationError && (
             <div className="flex items-center gap-2 rounded-xl border border-zinc-950 bg-zinc-100 px-3 py-2 text-xs text-zinc-950 dark:border-white dark:bg-zinc-900 dark:text-white">
@@ -368,18 +392,21 @@ export function ToolWorkspace({
                       {formatBytes(out.size_bytes)} · {out.mime_type}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      downloadProtectedFile(runner.getDownloadUrl(out.id), out.original_filename).catch((err) =>
-                        toast.error(extractApiError(err)),
-                      )
-                    }
-                    className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-zinc-950 px-3.5 py-2 text-xs font-medium text-white hover:bg-zinc-800 sm:min-h-[36px] sm:py-1.5 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    Download
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <GoogleDriveExportButton fileId={out.id} filename={out.original_filename} />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadProtectedFile(runner.getDownloadUrl(out.id), out.original_filename).catch((err) =>
+                          toast.error(extractApiError(err)),
+                        )
+                      }
+                      className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-zinc-950 px-3.5 py-2 text-xs font-medium text-white hover:bg-zinc-800 sm:min-h-[36px] sm:py-1.5 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Download
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>

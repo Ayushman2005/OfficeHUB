@@ -10,6 +10,7 @@ import { useWorkspaceStore } from '@/stores/useWorkspaceStore';
 import type { DashboardSummary, ProcessingJob } from '@/types';
 import { formatBytes } from '@/utils/format';
 import { Badge, Card } from '@/components/ui/Primitives';
+import { GoogleDriveExportButton } from '@/components/google/GoogleDriveExportButton';
 
 export function RecentFilesPage() {
   const authenticated = useAuthStore((s) => s.authenticated);
@@ -43,18 +44,21 @@ export function RecentFilesPage() {
                     {formatBytes(f.size_bytes)} · {f.is_output ? 'Processed Output' : 'Upload'}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    downloadProtectedFile(`/jobs/files/${f.id}/download`, f.original_filename).catch((err) =>
-                      toast.error(extractApiError(err)),
-                    )
-                  }
-                  className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl bg-zinc-950 px-3 py-1.5 text-xs font-medium text-white hover:bg-zinc-800 sm:min-h-[34px] dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  Download
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <GoogleDriveExportButton fileId={f.id} filename={f.original_filename} />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadProtectedFile(`/jobs/files/${f.id}/download`, f.original_filename).catch((err) =>
+                        toast.error(extractApiError(err)),
+                      )
+                    }
+                    className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl bg-zinc-950 px-3 py-1.5 text-xs font-medium text-white hover:bg-zinc-800 sm:min-h-[34px] dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Download
+                  </button>
+                </div>
               </div>
             ))}
           </div>
@@ -89,18 +93,25 @@ export function RecentFilesPage() {
                     {job.status}
                   </Badge>
                   {job.output_files[0] && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        downloadProtectedFile(
-                          `/jobs/files/${job.output_files[0].id}/download`,
-                          job.output_files[0].original_filename,
-                        ).catch((err) => toast.error(extractApiError(err)))
-                      }
-                      className="text-xs font-semibold text-zinc-950 underline dark:text-white"
-                    >
-                      Download
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <GoogleDriveExportButton
+                        fileId={job.output_files[0].id}
+                        filename={job.output_files[0].original_filename}
+                        variant="ghost"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          downloadProtectedFile(
+                            `/jobs/files/${job.output_files[0].id}/download`,
+                            job.output_files[0].original_filename,
+                          ).catch((err) => toast.error(extractApiError(err)))
+                        }
+                        className="text-xs font-semibold text-zinc-950 underline dark:text-white"
+                      >
+                        Download
+                      </button>
+                    </div>
                   )}
                 </div>
               </div>

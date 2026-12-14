@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import re
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,10 +14,16 @@ from typing import Any
 import docx
 import numpy as np
 import pymupdf
+from PIL import Image
+from pptx import Presentation
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import CorruptedFileError, OfficeHubError, ValidationError
+from app.core.logging import get_logger
+from app.engines.common import run_ocr_on_image
 from app.engines.spreadsheet_engine import inspect_spreadsheet
+
+logger = get_logger("officehub.ai_engine")
 
 
 @dataclass
@@ -30,6 +38,7 @@ class LLMProvider(ABC):
     """Abstract base class for pluggable external LLM providers."""
 
     name: str
+    supports_semantic_embeddings: bool = False
 
     @abstractmethod
     async def generate(
@@ -40,6 +49,18 @@ class LLMProvider(ABC):
         temperature: float = 0.3,
     ) -> LLMResult:
         raise NotImplementedError
+
+    async def generate_stream(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, str]],
+        temperature: float = 0.3,
+    ) -> AsyncIterator[str]:
+        """Stream assistant text chunks; falls back cleanly to single non-streaming turn."""
+        res = await self.generate(system_prompt=system_prompt, messages=messages, temperature=temperature)
+        if res.text:
+            yield res.text
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         """Default lightweight local hashed-trigram embedding when provider lacks an embedding endpoint."""
@@ -74,12 +95,43 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
     return float(np.dot(va, vb) / denom)
 
 
+_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+
+
+def lexical_overlap_score(query: str, text: str) -> float:
+    """Compute normalized token overlap score between query and document chunk."""
+    q_tokens = set(_TOKEN_RE.findall(query.lower()))
+    if not q_tokens:
+        return 0.0
+    t_tokens = set(_TOKEN_RE.findall(text.lower()))
+    if not t_tokens:
+        return 0.0
+    hits = len(q_tokens & t_tokens)
+    return hits / len(q_tokens)
+
+
+def hybrid_retrieval_score(
+    query: str,
+    query_vec: list[float],
+    chunk_text: str,
+    chunk_vec: list[float],
+) -> float:
+    """Blend vector cosine similarity and exact lexical token match cleanly."""
+    lexical = lexical_overlap_score(query, chunk_text)
+    if not query_vec or not chunk_vec or len(query_vec) != len(chunk_vec):
+        return lexical
+    semantic = max(0.0, cosine_similarity(query_vec, chunk_vec))
+    return (0.72 * semantic) + (0.28 * lexical)
+
+
 class GeminiProvider(LLMProvider):
     name = "gemini"
+    supports_semantic_embeddings = True
 
-    def __init__(self, api_key: str, model: str) -> None:
+    def __init__(self, api_key: str, model: str, embedding_model: str = "gemini-embedding-001") -> None:
         self.api_key = api_key
         self.model = model
+        self.embedding_model = embedding_model
 
     async def generate(self, *, system_prompt: str, messages: list[dict[str, str]], temperature: float = 0.3) -> LLMResult:
         from google import genai
@@ -102,6 +154,55 @@ class GeminiProvider(LLMProvider):
             prompt_tokens=int(getattr(usage, "prompt_token_count", 0) or 0),
             completion_tokens=int(getattr(usage, "candidates_token_count", 0) or 0),
         )
+
+    async def generate_stream(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, str]],
+        temperature: float = 0.3,
+    ) -> AsyncIterator[str]:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=self.api_key)
+        transcript = "\n\n".join(f"{m['role'].upper()}: {m['content']}" for m in messages)
+        stream = await client.aio.models.generate_content_stream(
+            model=self.model,
+            contents=transcript,
+            config=types.GenerateContentConfig(
+                system_instruction=system_prompt,
+                temperature=temperature,
+            ),
+        )
+        async for chunk in stream:
+            piece = getattr(chunk, "text", None)
+            if piece:
+                yield piece
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        try:
+            from google import genai
+
+            client = genai.Client(api_key=self.api_key)
+            vectors: list[list[float]] = []
+            for start in range(0, len(texts), 50):
+                batch = [t[:8000] if t else " " for t in texts[start : start + 50]]
+                resp = await client.aio.models.embed_content(
+                    model=self.embedding_model,
+                    contents=batch,
+                )
+                for emb in getattr(resp, "embeddings", None) or []:
+                    vals = [float(v) for v in (getattr(emb, "values", None) or [])]
+                    if vals:
+                        vectors.append(vals)
+            if len(vectors) == len(texts):
+                return vectors
+        except Exception as exc:
+            logger.warning("Gemini embedding fallback to local hash", extra={"extra_data": {"error": str(exc)[:180]}})
+        return [local_hash_embedding(t) for t in texts]
 
 
 class GroqProvider(LLMProvider):
@@ -127,14 +228,46 @@ class GroqProvider(LLMProvider):
                 completion_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
             )
 
+    async def generate_stream(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, str]],
+        temperature: float = 0.3,
+    ) -> AsyncIterator[str]:
+        from groq import AsyncGroq
+
+        async with AsyncGroq(api_key=self.api_key, timeout=60.0) as client:
+            full_msgs = [{"role": "system", "content": system_prompt}, *messages]
+            stream = await client.chat.completions.create(
+                model=self.model,
+                messages=full_msgs,
+                temperature=temperature,
+                stream=True,
+            )
+            async for event in stream:
+                choices = getattr(event, "choices", None) or []
+                if choices:
+                    piece = getattr(choices[0].delta, "content", None)
+                    if piece:
+                        yield piece
+
 
 class OpenAIProvider(LLMProvider):
     name = "openai"
+    supports_semantic_embeddings = True
 
-    def __init__(self, api_key: str, model: str, base_url: str) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        base_url: str,
+        embedding_model: str = "text-embedding-3-small",
+    ) -> None:
         self.api_key = api_key
         self.model = model
         self.base_url = base_url
+        self.embedding_model = embedding_model
 
     async def generate(self, *, system_prompt: str, messages: list[dict[str, str]], temperature: float = 0.3) -> LLMResult:
         from openai import AsyncOpenAI
@@ -152,6 +285,49 @@ class OpenAIProvider(LLMProvider):
                 completion_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
             )
 
+    async def generate_stream(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, str]],
+        temperature: float = 0.3,
+    ) -> AsyncIterator[str]:
+        from openai import AsyncOpenAI
+
+        async with AsyncOpenAI(api_key=self.api_key, base_url=self.base_url or None, timeout=60.0) as client:
+            full_msgs = [{"role": "system", "content": system_prompt}, *messages]
+            stream = await client.chat.completions.create(
+                model=self.model,
+                messages=full_msgs,
+                temperature=temperature,
+                stream=True,
+            )
+            async for event in stream:
+                choices = getattr(event, "choices", None) or []
+                if choices:
+                    piece = getattr(choices[0].delta, "content", None)
+                    if piece:
+                        yield piece
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        try:
+            from openai import AsyncOpenAI
+
+            async with AsyncOpenAI(api_key=self.api_key, base_url=self.base_url or None, timeout=60.0) as client:
+                vectors: list[list[float]] = []
+                for start in range(0, len(texts), 64):
+                    batch = [t[:8000] if t else " " for t in texts[start : start + 64]]
+                    resp = await client.embeddings.create(model=self.embedding_model, input=batch)
+                    ordered = sorted(resp.data, key=lambda d: d.index)
+                    vectors.extend([float(v) for v in item.embedding] for item in ordered)
+                if len(vectors) == len(texts):
+                    return vectors
+        except Exception as exc:
+            logger.warning("OpenAI embedding fallback to local hash", extra={"extra_data": {"error": str(exc)[:180]}})
+        return [local_hash_embedding(t) for t in texts]
+
 
 def resolve_ai_provider(provider_name: str | None = None, settings: Settings | None = None) -> LLMProvider:
     """Instantiate configured LLM provider without exposing API keys."""
@@ -161,18 +337,18 @@ def resolve_ai_provider(provider_name: str | None = None, settings: Settings | N
 
     target = (provider_name or cfg.DEFAULT_AI_PROVIDER or "gemini").lower()
     if target == "gemini" and cfg.GEMINI_API_KEY:
-        return GeminiProvider(cfg.GEMINI_API_KEY, cfg.GEMINI_MODEL)
+        return GeminiProvider(cfg.GEMINI_API_KEY, cfg.GEMINI_MODEL, cfg.GEMINI_EMBEDDING_MODEL)
     if target == "groq" and cfg.GROQ_API_KEY:
         return GroqProvider(cfg.GROQ_API_KEY, cfg.GROQ_MODEL)
     if target == "openai" and cfg.OPENAI_API_KEY:
-        return OpenAIProvider(cfg.OPENAI_API_KEY, cfg.OPENAI_MODEL, cfg.OPENAI_BASE_URL)
+        return OpenAIProvider(cfg.OPENAI_API_KEY, cfg.OPENAI_MODEL, cfg.OPENAI_BASE_URL, cfg.OPENAI_EMBEDDING_MODEL)
 
     if cfg.GEMINI_API_KEY:
-        return GeminiProvider(cfg.GEMINI_API_KEY, cfg.GEMINI_MODEL)
+        return GeminiProvider(cfg.GEMINI_API_KEY, cfg.GEMINI_MODEL, cfg.GEMINI_EMBEDDING_MODEL)
     if cfg.GROQ_API_KEY:
         return GroqProvider(cfg.GROQ_API_KEY, cfg.GROQ_MODEL)
     if cfg.OPENAI_API_KEY:
-        return OpenAIProvider(cfg.OPENAI_API_KEY, cfg.OPENAI_MODEL, cfg.OPENAI_BASE_URL)
+        return OpenAIProvider(cfg.OPENAI_API_KEY, cfg.OPENAI_MODEL, cfg.OPENAI_BASE_URL, cfg.OPENAI_EMBEDDING_MODEL)
 
     raise OfficeHubError(
         "No AI provider API key is configured on the server. Set GEMINI_API_KEY, GROQ_API_KEY, or OPENAI_API_KEY in .env.",
@@ -181,12 +357,32 @@ def resolve_ai_provider(provider_name: str | None = None, settings: Settings | N
     )
 
 
+def resolve_embedding_provider(provider_name: str | None = None, settings: Settings | None = None) -> LLMProvider | None:
+    """Return a semantic-embedding-capable provider if configured (Gemini or OpenAI)."""
+    cfg = settings or get_settings()
+    if not cfg.AI_MODULE_ENABLED:
+        return None
+    target = (provider_name or cfg.DEFAULT_AI_PROVIDER or "gemini").lower()
+    if target == "gemini" and cfg.GEMINI_API_KEY:
+        return GeminiProvider(cfg.GEMINI_API_KEY, cfg.GEMINI_MODEL, cfg.GEMINI_EMBEDDING_MODEL)
+    if target == "openai" and cfg.OPENAI_API_KEY:
+        return OpenAIProvider(cfg.OPENAI_API_KEY, cfg.OPENAI_MODEL, cfg.OPENAI_BASE_URL, cfg.OPENAI_EMBEDDING_MODEL)
+    if cfg.GEMINI_API_KEY:
+        return GeminiProvider(cfg.GEMINI_API_KEY, cfg.GEMINI_MODEL, cfg.GEMINI_EMBEDDING_MODEL)
+    if cfg.OPENAI_API_KEY:
+        return OpenAIProvider(cfg.OPENAI_API_KEY, cfg.OPENAI_MODEL, cfg.OPENAI_BASE_URL, cfg.OPENAI_EMBEDDING_MODEL)
+    return None
+
+
 _AI_TEXT_EXTENSIONS = {".txt", ".md", ".markdown", ".csv", ".tsv", ".log", ".yaml", ".yml", ".html", ".htm"}
+_AI_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 
 
-def extract_document_pages(path: Path) -> list[tuple[int, str]]:
-    """Extract (page_number, text) pairs from PDF, DOCX, TXT, MD, or tabular files."""
+def extract_document_pages_with_stats(path: Path, *, ocr_fallback: bool = True) -> tuple[list[tuple[int, str]], int]:
+    """Extract (page_number, text) pairs with optional OCR fallback for scanned PDFs and images."""
     ext = path.suffix.lower()
+    ocr_pages = 0
+
     if ext == ".pdf":
         try:
             doc = pymupdf.open(str(path), filetype="pdf")
@@ -195,9 +391,59 @@ def extract_document_pages(path: Path) -> list[tuple[int, str]]:
         try:
             if doc.needs_pass:
                 raise ValidationError("Unlock encrypted PDF before sending to AI Assistant.")
-            return [(idx + 1, doc[idx].get_text("text").strip()) for idx in range(doc.page_count)]
+            pages: list[tuple[int, str]] = []
+            for idx in range(doc.page_count):
+                page = doc[idx]
+                txt = page.get_text("text").strip()
+                if ocr_fallback and len(txt) < 20:
+                    try:
+                        pix = page.get_pixmap(dpi=150, alpha=False)
+                        img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
+                        ocr_txt, _boxes, _engine = run_ocr_on_image(img)
+                        if len(ocr_txt.strip()) > len(txt):
+                            txt = ocr_txt.strip()
+                            ocr_pages += 1
+                    except Exception as exc:
+                        logger.warning("PDF page OCR fallback skipped", extra={"extra_data": {"page": idx + 1, "error": str(exc)[:140]}})
+                pages.append((idx + 1, txt))
+            return pages, ocr_pages
         finally:
             doc.close()
+
+    if ext in _AI_IMAGE_EXTENSIONS:
+        if not ocr_fallback:
+            raise ValidationError("OCR fallback is required to index image files.")
+        try:
+            with Image.open(path) as img:
+                ocr_txt, _boxes, _engine = run_ocr_on_image(img.convert("RGB"))
+            return ([(1, ocr_txt)] if ocr_txt.strip() else []), (1 if ocr_txt.strip() else 0)
+        except Exception as exc:
+            raise CorruptedFileError("Unable to extract text from the uploaded image.") from exc
+
+    if ext == ".pptx":
+        try:
+            prs = Presentation(str(path))
+        except Exception as exc:
+            raise CorruptedFileError("The PowerPoint file appears corrupted or invalid.") from exc
+        slides: list[tuple[int, str]] = []
+        for s_idx, slide in enumerate(prs.slides, start=1):
+            parts: list[str] = []
+            for shape in slide.shapes:
+                if getattr(shape, "has_text_frame", False) and shape.text_frame:
+                    t = shape.text_frame.text.strip()
+                    if t:
+                        parts.append(t)
+                elif getattr(shape, "has_table", False) and shape.table:
+                    for row in shape.table.rows:
+                        row_txt = " | ".join(c.text.strip() for c in row.cells if c.text.strip())
+                        if row_txt:
+                            parts.append(row_txt)
+            if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
+                note = slide.notes_slide.notes_text_frame.text.strip()
+                if note:
+                    parts.append(f"Speaker Notes: {note}")
+            slides.append((s_idx, "\n".join(parts)))
+        return slides, 0
 
     if ext == ".docx":
         try:
@@ -210,11 +456,11 @@ def extract_document_pages(path: Path) -> list[tuple[int, str]]:
                 cells = [c.text.strip() for c in row.cells if c.text.strip()]
                 if cells:
                     lines.append(" | ".join(cells))
-        pages: list[tuple[int, str]] = []
+        docx_pages: list[tuple[int, str]] = []
         step = 15
         for i in range(0, max(1, len(lines)), step):
-            pages.append((i // step + 1, "\n".join(lines[i : i + step])))
-        return pages
+            docx_pages.append((i // step + 1, "\n".join(lines[i : i + step])))
+        return docx_pages, 0
 
     if ext in {".xlsx", ".xls", ".csv", ".json"}:
         summary = inspect_spreadsheet(path)
@@ -224,13 +470,19 @@ def extract_document_pages(path: Path) -> list[tuple[int, str]]:
             f"Statistics: {summary['stats']}\n"
             f"Sample Rows: {summary['preview_rows'][:25]}"
         )
-        return [(1, text)]
+        return [(1, text)], 0
 
     if ext not in _AI_TEXT_EXTENSIONS:
         raise ValidationError(f"File format '{ext or 'none'}' does not contain extractable text for AI indexing.")
 
     text = path.read_text(encoding="utf-8", errors="replace")
-    return [(1, text)]
+    return [(1, text)], 0
+
+
+def extract_document_pages(path: Path, *, ocr_fallback: bool = True) -> list[tuple[int, str]]:
+    """Extract (page_number, text) pairs from PDF, scanned images, PPTX, DOCX, TXT, MD, or tabular files."""
+    pages, _ocr = extract_document_pages_with_stats(path, ocr_fallback=ocr_fallback)
+    return pages
 
 
 def semantic_chunk_pages(

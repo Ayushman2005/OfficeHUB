@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Command } from 'cmdk';
 import { useNavigate } from 'react-router-dom';
-import { ArrowRight, Moon, Search, Sun, Workflow, X } from 'lucide-react';
+import { ArrowRight, Calendar, HardDrive, Moon, Search, Sun, Workflow, X } from 'lucide-react';
 import { useToolCatalog } from '@/hooks/useCatalog';
+import { useGoogleWorkspaceStore } from '@/stores/useGoogleWorkspaceStore';
 import { useThemeStore } from '@/stores/useThemeStore';
 import { useWorkspaceStore } from '@/stores/useWorkspaceStore';
 import { fuzzyScore } from '@/utils/format';
@@ -14,6 +15,7 @@ export function CommandPalette() {
   const navigate = useNavigate();
   const { data: tools = [] } = useToolCatalog();
   const { resolved, setMode } = useThemeStore();
+  const connectGoogle = useGoogleWorkspaceStore((s) => s.connect);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -121,6 +123,23 @@ export function CommandPalette() {
               >
                 <Workflow className="h-4 w-4" />
                 Open Multi-Step Workflows
+              </Command.Item>
+              <Command.Item
+                onSelect={() => go('/workspace')}
+                className="flex min-h-[44px] cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-sm text-zinc-800 aria-selected:bg-zinc-950 aria-selected:text-white dark:text-zinc-200 dark:aria-selected:bg-white dark:aria-selected:text-zinc-950"
+              >
+                <Calendar className="h-4 w-4" />
+                Open Planner &amp; Google Calendar
+              </Command.Item>
+              <Command.Item
+                onSelect={() => {
+                  setOpen(false);
+                  connectGoogle().catch(() => {});
+                }}
+                className="flex min-h-[44px] cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-sm text-zinc-800 aria-selected:bg-zinc-950 aria-selected:text-white dark:text-zinc-200 dark:aria-selected:bg-white dark:aria-selected:text-zinc-950"
+              >
+                <HardDrive className="h-4 w-4" />
+                Connect Google Drive &amp; Calendar
               </Command.Item>
             </Command.Group>
           </Command.List>

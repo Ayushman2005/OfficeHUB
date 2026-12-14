@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { api, extractApiError, setAccessToken } from '@/services/api';
 import { signInWithFirebaseGoogle, signOutFirebaseIfInitialized } from '@/services/firebase';
+import { useGoogleWorkspaceStore } from '@/stores/useGoogleWorkspaceStore';
 import type { FirebaseWebConfig, User } from '@/types';
 
 let authGeneration = 0;
@@ -126,6 +127,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       await signOutFirebaseIfInitialized();
     } finally {
       setAccessToken(null);
+      useGoogleWorkspaceStore.getState().disconnect();
       set({ user: null, authenticated: false });
       logoutListener?.();
     }

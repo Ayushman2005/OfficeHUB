@@ -23,7 +23,10 @@ import { useWorkspaceStore } from '@/stores/useWorkspaceStore';
 import type { DashboardSummary, ToolDefinition } from '@/types';
 import { formatBytes } from '@/utils/format';
 import { Badge, Card, Skeleton } from '@/components/ui/Primitives';
+import { Button } from '@/components/ui/Button';
 import { OfficeHubLogo, OfficeHubMonogram } from '@/components/OfficeHubLogo';
+import { GoogleCalendarPanel } from '@/components/google/GoogleCalendarPanel';
+import { GoogleDriveModal } from '@/components/google/GoogleDriveModal';
 
 export function DashboardPage() {
   const { user, authenticated } = useAuthStore();
@@ -37,6 +40,7 @@ export function DashboardPage() {
 
   const [recommended, setRecommended] = useState<Array<{ slug: string; name: string; category: string; description: string }>>([]);
   const [droppedName, setDroppedName] = useState<string | null>(null);
+  const [driveOpen, setDriveOpen] = useState(false);
 
   const { data: summary } = useQuery({
     queryKey: ['users', 'dashboard-summary', authenticated],
@@ -154,6 +158,33 @@ export function DashboardPage() {
             <p className="mt-0.5 text-xs text-zinc-500">PDF, DOCX, XLSX, PNG, HEIC, MP4, ZIP &amp; more</p>
           </div>
 
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] text-zinc-500">Or analyze a file from Google Drive:</span>
+            <Button type="button" size="sm" variant="secondary" onClick={() => setDriveOpen(true)}>
+              <HardDrive className="h-3.5 w-3.5" />
+              Import from Drive
+            </Button>
+          </div>
+
+          <GoogleDriveModal
+            open={driveOpen}
+            onClose={() => setDriveOpen(false)}
+            onImportComplete={async (imported) => {
+              const f = imported[0];
+              if (!f) return;
+              setDroppedName(f.name);
+              try {
+                const res = await api.get<{ recommended: Array<{ slug: string; name: string; category: string; description: string }> }>(
+                  '/system/recommend',
+                  { params: { filename: f.name } },
+                );
+                setRecommended(res.data.recommended);
+              } catch (err) {
+                toast.error(extractApiError(err));
+              }
+            }}
+          />
+
           {droppedName && (
             <div className="space-y-2">
               <div className="text-xs font-medium text-zinc-500">Recommended for {droppedName}:</div>
@@ -220,6 +251,9 @@ export function DashboardPage() {
           )}
         </Card>
       </div>
+
+      {/* Google Calendar & Quick Schedule */}
+      <GoogleCalendarPanel compact />
 
       {/* Quick Access */}
       <div>

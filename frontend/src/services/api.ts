@@ -18,9 +18,19 @@ export const WS_BASE_URL = deriveWsBaseUrl();
 
 let accessTokenMemory: string | null = null;
 let authFailureHandler: (() => void) | null = null;
+let googleTokenGetter: (() => string | null) | null = null;
+let googleAuthExpiredHandler: (() => void) | null = null;
 
 export function setOnAuthFailure(handler: (() => void) | null): void {
   authFailureHandler = handler;
+}
+
+export function setGoogleTokenProvider(
+  getter: (() => string | null) | null,
+  onExpired?: (() => void) | null,
+): void {
+  googleTokenGetter = getter;
+  googleAuthExpiredHandler = onExpired ?? null;
 }
 
 export function setAccessToken(token: string | null): void {
@@ -52,6 +62,12 @@ api.interceptors.request.use(
     if (accessTokenMemory) {
       config.headers.Authorization = `Bearer ${accessTokenMemory}`;
     }
+    if (config.url?.startsWith('/google') && googleTokenGetter) {
+      const gTok = googleTokenGetter();
+      if (gTok && !config.headers['X-Google-Access-Token']) {
+        config.headers['X-Google-Access-Token'] = gTok;
+      }
+    }
     return config;
   },
   (error) => Promise.reject(error),
@@ -74,6 +90,13 @@ api.interceptors.response.use(
   async (error: AxiosError) => {
     const original = error.config as TrackedRequestConfig | undefined;
     finalizeTrackedRequest(original);
+    if (
+      error.response?.status === 401 &&
+      original?.url?.startsWith('/google')
+    ) {
+      googleAuthExpiredHandler?.();
+      return Promise.reject(error);
+    }
     if (
       error.response?.status === 401 &&
       original &&

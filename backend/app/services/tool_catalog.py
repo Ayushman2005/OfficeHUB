@@ -148,7 +148,7 @@ TOOL_CATALOG: tuple[ToolDefinition, ...] = (
     ToolDefinition("dev-utilities", "productivity", "Dev & Encoding Utilities", "Cryptographic Password & UUID generators, JSON formatter, URL & Base64 codecs, Clipboard pad.", (), False, True, True, False, None, ("calculators", "file-inspector")),
 
     # --- AI Assistant ---
-    ToolDefinition("ai-assistant", "ai", "AI Office Assistant & RAG", "Summarize, chat with PDFs with page citations, rewrite, translate, analyze resumes, and inspect spreadsheets.", (".pdf", ".docx", ".txt", ".md", ".csv", ".xlsx"), False, False, False, False, "Requires explicit user consent and configured server LLM API key.", ("pdf-ocr", "spreadsheet-studio")),
+    ToolDefinition("ai-assistant", "ai", "AI Office Assistant & RAG", "Summarize, chat across documents with hybrid vector RAG & page citations, OCR scans, rewrite, translate, and analyze spreadsheets.", (".pdf", ".docx", ".pptx", ".txt", ".md", ".csv", ".xlsx", ".png", ".jpg", ".jpeg", ".webp"), False, False, False, False, "Requires explicit user consent and configured server LLM API key.", ("pdf-ocr", "spreadsheet-studio")),
 )
 
 TOOL_BY_SLUG: dict[str, ToolDefinition] = {t.slug: t for t in TOOL_CATALOG}

@@ -18,6 +18,7 @@ from app.api.v1 import (
     auth,
     document,
     files,
+    google,
     image,
     jobs,
     media,
@@ -119,7 +120,7 @@ def create_app() -> FastAPI:
         allow_origins=settings.CORS_ORIGINS,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Guest-Session", "X-Requested-With"],
+        allow_headers=["Authorization", "Content-Type", "X-Guest-Session", "X-Google-Access-Token", "X-Requested-With"],
         expose_headers=["Content-Disposition"],
     )
 
@@ -140,6 +141,7 @@ def create_app() -> FastAPI:
     app.include_router(workflows.router, prefix=api_prefix)
     app.include_router(admin.router, prefix=api_prefix)
     app.include_router(ai.router, prefix=api_prefix)
+    app.include_router(google.router, prefix=api_prefix)
 
     @app.get("/")
     async def root() -> dict[str, str]:
