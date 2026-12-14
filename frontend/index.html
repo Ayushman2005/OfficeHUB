@@ -13,9 +13,58 @@
       href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
       rel="stylesheet"
     />
+    <style>
+      @keyframes oh-pre-spin { to { transform: rotate(360deg); } }
+      @keyframes oh-pre-sweep { 0% { transform: translateX(-100%); } 100% { transform: translateX(220%); } }
+      #oh-splash {
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        background: #ffffff;
+        color: #09090b;
+        font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      }
+      @media (prefers-color-scheme: dark) {
+        #oh-splash { background: #000000; color: #fafafa; }
+      }
+      html.dark #oh-splash { background: #000000; color: #fafafa; }
+      html:not(.dark) #oh-splash { background: #ffffff; color: #09090b; }
+      .oh-pre-ring { animation: oh-pre-spin 0.85s linear infinite; }
+      .oh-pre-bar { animation: oh-pre-sweep 1.2s ease-in-out infinite; }
+    </style>
+    <script>
+      try {
+        var raw = localStorage.getItem('officehub-theme');
+        if (raw) {
+          var parsed = JSON.parse(raw);
+          var mode = parsed && parsed.state && parsed.state.mode;
+          var isDark = mode === 'dark' || (mode !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          document.documentElement.classList.toggle('dark', isDark);
+        } else if (window.matchMedia('(prefers-color-scheme: dark)').matches) {
+          document.documentElement.classList.add('dark');
+        }
+      } catch (e) {}
+    </script>
   </head>
   <body class="antialiased selection:bg-zinc-900 selection:text-white dark:selection:bg-white dark:selection:text-black">
-    <div id="root"></div>
+    <div id="root">
+      <div id="oh-splash" role="status" aria-label="Loading OfficeHub">
+        <div style="position:relative;width:68px;height:68px;display:flex;align-items:center;justify-content:center;">
+          <svg viewBox="0 0 64 64" fill="none" class="oh-pre-ring" style="width:68px;height:68px;">
+            <circle cx="32" cy="32" r="28" stroke="currentColor" stroke-opacity="0.16" stroke-width="2.5" />
+            <path d="M32 4A28 28 0 0 1 60 32" stroke="currentColor" stroke-width="2.75" stroke-linecap="round" />
+          </svg>
+          <span style="position:absolute;font-family:'Fraunces',Georgia,serif;font-weight:700;font-size:17px;letter-spacing:-0.04em;">OH</span>
+        </div>
+        <div style="font-family:'Fraunces',Georgia,serif;font-weight:700;font-size:18px;letter-spacing:-0.02em;">Officehub</div>
+        <div style="width:140px;height:3px;border-radius:999px;overflow:hidden;background:rgba(127,127,127,0.22);">
+          <div class="oh-pre-bar" style="width:45%;height:100%;border-radius:999px;background:currentColor;"></div>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

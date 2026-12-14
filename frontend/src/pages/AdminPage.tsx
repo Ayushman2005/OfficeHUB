@@ -4,7 +4,8 @@ import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recha
 import { api, extractApiError } from '@/services/api';
 import { useThemeStore } from '@/stores/useThemeStore';
 import { Button } from '@/components/ui/Button';
-import { Badge, Card, Skeleton } from '@/components/ui/Primitives';
+import { Badge, Card } from '@/components/ui/Primitives';
+import { LoadingScreen } from '@/components/ui/LoadingScreen';
 import { formatBytes } from '@/utils/format';
 
 interface AdminOverview {
@@ -50,12 +51,7 @@ export function AdminPage() {
   });
 
   if (isLoading) {
-    return (
-      <div className="mx-auto max-w-7xl space-y-4">
-        <Skeleton className="h-12 w-64" />
-        <Skeleton className="h-40" />
-      </div>
-    );
+    return <LoadingScreen title="Loading admin telemetry..." subtitle="Fetching system metrics & job statistics" />;
   }
 
   if (isError) {

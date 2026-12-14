@@ -81,3 +81,55 @@
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
+
+@keyframes officehub-orbit {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes officehub-sweep {
+  0% {
+    transform: translateX(-100%);
+  }
+  50% {
+    transform: translateX(35%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+@keyframes officehub-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.officehub-spin {
+  animation: officehub-orbit 0.85s linear infinite;
+}
+
+.officehub-sweep-bar {
+  animation: officehub-sweep 1.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.officehub-pill-enter {
+  animation: officehub-fade-up 0.16s ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .officehub-spin {
+    animation-duration: 2.2s;
+  }
+  .officehub-sweep-bar {
+    animation: none;
+    width: 100%;
+    transform: none;
+  }
+}

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { sanitizeHtml } from '@/utils/sanitizeHtml';
@@ -7,6 +7,8 @@ import { CalculatorsPanel, DevUtilitiesPanel } from '@/features/productivity/Ins
 import { DocumentToolStudio } from '@/features/document/DocumentToolStudio';
 import { PageReorderGrid } from '@/features/pdf/PdfViewerPanel';
 import { AuthPage } from '@/pages/AuthPage';
+import { GlobalLoadingIndicator, LoadingScreen } from '@/components/ui/LoadingScreen';
+import { useLoadingStore } from '@/stores/useLoadingStore';
 import type { ToolDefinition } from '@/types';
 
 describe('Audit regression tests', () => {
@@ -108,5 +110,35 @@ describe('Audit regression tests', () => {
     );
     expect(screen.getByText(/Drag & drop files here/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Process Now/i })).not.toBeDisabled();
+  });
+
+  it('renders LoadingScreen and shows GlobalLoadingIndicator when loading store is active', () => {
+    vi.useFakeTimers();
+    const qc = new QueryClient();
+    useLoadingStore.setState({ apiRequests: 0, manualTasks: 0, activeLabel: null });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <LoadingScreen title="Loading test view..." subtitle="Unit verification" />
+        <GlobalLoadingIndicator />
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByText('Loading test view...')).toBeInTheDocument();
+    expect(screen.queryByText('Syncing workspace...')).toBeNull();
+
+    act(() => {
+      useLoadingStore.getState().startLoading('Syncing workspace...');
+    });
+    act(() => {
+      vi.advanceTimersByTime(150);
+    });
+    expect(screen.getByText('Syncing workspace...')).toBeInTheDocument();
+
+    act(() => {
+      useLoadingStore.getState().stopLoading();
+    });
+    expect(screen.queryByText('Syncing workspace...')).toBeNull();
+    vi.useRealTimers();
   });
 });

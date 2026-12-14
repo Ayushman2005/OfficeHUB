@@ -9,7 +9,6 @@ import {
   Download,
   File as FileIcon,
   Info,
-  Loader2,
   Play,
   RotateCcw,
   Star,
@@ -28,6 +27,7 @@ import { downloadProtectedFile } from '@/utils/download';
 import { formatBytes, formatDurationMs } from '@/utils/format';
 import { Badge, Card, ProgressBar } from './ui/Primitives';
 import { Button } from './ui/Button';
+import { OfficeHubSpinner } from './ui/LoadingScreen';
 
 interface ToolWorkspaceProps {
   tool: ToolDefinition;
@@ -264,7 +264,7 @@ export function ToolWorkspace({
             size="lg"
             className="w-full sm:w-auto"
           >
-            {isRunning ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+            {isRunning ? <OfficeHubSpinner size="sm" /> : <Play className="h-4 w-4" />}
             {isRunning ? 'Processing...' : executeLabel}
           </Button>
           {isRunning && runner.job && (

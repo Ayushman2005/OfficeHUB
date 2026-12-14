@@ -6,6 +6,7 @@ import { api, extractApiError } from '@/services/api';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Primitives';
 import { OfficeHubLogo } from '@/components/OfficeHubLogo';
+import { LoadingScreen } from '@/components/ui/LoadingScreen';
 import { formatBytes } from '@/utils/format';
 
 interface ShareMeta {
@@ -87,7 +88,11 @@ export function SharePage() {
             </Button>
           </>
         ) : (
-          <p className="text-xs text-zinc-500">Loading shared file metadata...</p>
+          <LoadingScreen
+            title="Loading shared file..."
+            subtitle="Checking link metadata & download quota"
+            className="min-h-[180px] py-4"
+          />
         )}
       </Card>
     </div>

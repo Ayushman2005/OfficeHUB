@@ -3,10 +3,11 @@ import { Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useDropzone } from 'react-dropzone';
 import { toast } from 'sonner';
-import { Bot, FileCheck, Loader2, Send, ShieldAlert, Sparkles } from 'lucide-react';
+import { Bot, FileCheck, Send, ShieldAlert, Sparkles } from 'lucide-react';
 import { api, extractApiError } from '@/services/api';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { Button } from '@/components/ui/Button';
+import { OfficeHubSpinner } from '@/components/ui/LoadingScreen';
 import { Badge, Card } from '@/components/ui/Primitives';
 import type { UploadedFileItem } from '@/types';
 
@@ -297,7 +298,7 @@ export function AIAssistantPage() {
               className="h-11 flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 text-base sm:h-10 sm:text-sm"
             />
             <Button type="submit" disabled={busy} className="w-full sm:w-auto">
-              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+              {busy ? <OfficeHubSpinner size="sm" /> : <Send className="h-4 w-4" />}
               Ask
             </Button>
           </form>
@@ -344,7 +345,7 @@ export function AIAssistantPage() {
           />
 
           <Button onClick={runWritingTask} disabled={busy}>
-            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+            {busy ? <OfficeHubSpinner size="sm" /> : <Sparkles className="h-4 w-4" />}
             Run AI Task
           </Button>
 

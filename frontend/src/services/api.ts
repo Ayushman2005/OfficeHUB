@@ -1,4 +1,5 @@
 import axios, { type AxiosError, type InternalAxiosRequestConfig } from 'axios';
+import { useLoadingStore } from '@/stores/useLoadingStore';
 
 export const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || '/api/v1';
@@ -36,19 +37,43 @@ export const api = axios.create({
   timeout: 120000,
 });
 
-api.interceptors.request.use((config: InternalAxiosRequestConfig) => {
-  if (accessTokenMemory) {
-    config.headers.Authorization = `Bearer ${accessTokenMemory}`;
+interface TrackedRequestConfig extends InternalAxiosRequestConfig {
+  _retry?: boolean;
+  _loadingTracked?: boolean;
+}
+
+api.interceptors.request.use(
+  (config: InternalAxiosRequestConfig) => {
+    const trackedConfig = config as TrackedRequestConfig;
+    if (!trackedConfig._loadingTracked) {
+      trackedConfig._loadingTracked = true;
+      useLoadingStore.getState().beginApiRequest();
+    }
+    if (accessTokenMemory) {
+      config.headers.Authorization = `Bearer ${accessTokenMemory}`;
+    }
+    return config;
+  },
+  (error) => Promise.reject(error),
+);
+
+function finalizeTrackedRequest(config: TrackedRequestConfig | undefined): void {
+  if (config?._loadingTracked) {
+    config._loadingTracked = false;
+    useLoadingStore.getState().endApiRequest();
   }
-  return config;
-});
+}
 
 let refreshPromise: Promise<string | null> | null = null;
 
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    finalizeTrackedRequest(response.config as TrackedRequestConfig | undefined);
+    return response;
+  },
   async (error: AxiosError) => {
-    const original = error.config as (InternalAxiosRequestConfig & { _retry?: boolean }) | undefined;
+    const original = error.config as TrackedRequestConfig | undefined;
+    finalizeTrackedRequest(original);
     if (
       error.response?.status === 401 &&
       original &&

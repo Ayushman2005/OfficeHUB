@@ -296,12 +296,20 @@ async def _send_via_emailjs_async(
     if not settings.emailjs_enabled:
         return False
 
+    clean_recipient = _clean_header(to_email)
+    clean_subject = _clean_header(subject)
     merged_params: dict[str, Any] = {
-        "to_email": _clean_header(to_email),
-        "subject": _clean_header(subject),
+        "to_email": clean_recipient,
+        "email": clean_recipient,
+        "user_email": clean_recipient,
+        "recipient_email": clean_recipient,
+        "recipient": clean_recipient,
+        "subject": clean_subject,
+        "title": clean_subject,
         "message": text_body,
         "html_content": html_body or text_body,
         "app_name": settings.APP_NAME,
+        "from_name": settings.APP_NAME,
     }
     if template_params:
         merged_params.update(template_params)

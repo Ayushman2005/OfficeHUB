@@ -8,7 +8,7 @@ import { setOnAuthFailure } from '@/services/api';
 import { setOnLogout, useAuthStore } from '@/stores/useAuthStore';
 import { useThemeStore } from '@/stores/useThemeStore';
 import { useWorkspaceStore } from '@/stores/useWorkspaceStore';
-import { Skeleton } from '@/components/ui/Primitives';
+import { GlobalLoadingIndicator, LoadingScreen } from '@/components/ui/LoadingScreen';
 
 const DashboardPage = lazy(() => import('@/pages/DashboardPage').then((m) => ({ default: m.DashboardPage })));
 const CategoryHubPage = lazy(() => import('@/pages/CategoryHubPage').then((m) => ({ default: m.CategoryHubPage })));
@@ -74,10 +74,7 @@ function RoutedErrorShell() {
         <ErrorBoundary resetKey={`${location.pathname}${location.search}`}>
           <Suspense
             fallback={
-              <div className="mx-auto max-w-5xl space-y-4">
-                <Skeleton className="h-12 w-72" />
-                <Skeleton className="h-64" />
-              </div>
+              <LoadingScreen title="Loading page..." subtitle="Preparing OfficeHub module" />
             }
           >
             <Routes>
@@ -110,6 +107,7 @@ export function App() {
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
         <BootstrapWrapper>
+          <GlobalLoadingIndicator />
           <Toaster richColors position="top-right" />
           <RoutedErrorShell />
         </BootstrapWrapper>

@@ -3,7 +3,8 @@ import { useParams } from 'react-router-dom';
 import { useToolCatalog } from '@/hooks/useCatalog';
 import { useJobRunner } from '@/hooks/useJobRunner';
 import { ToolWorkspace } from '@/components/ToolWorkspace';
-import { Card, Skeleton } from '@/components/ui/Primitives';
+import { Card } from '@/components/ui/Primitives';
+import { LoadingScreen } from '@/components/ui/LoadingScreen';
 import { PdfToolStudio } from '@/features/pdf/PdfToolStudio';
 import { ImageToolStudio } from '@/features/image/ImageToolStudio';
 import { DocumentToolStudio } from '@/features/document/DocumentToolStudio';
@@ -21,12 +22,7 @@ export function ToolRouterPage() {
   const [files, setFiles] = useState<File[]>([]);
 
   if (isLoading) {
-    return (
-      <div className="mx-auto max-w-5xl space-y-4">
-        <Skeleton className="h-12 w-64" />
-        <Skeleton className="h-64" />
-      </div>
-    );
+    return <LoadingScreen title="Loading tool..." subtitle="Preparing studio & processing options" />;
   }
 
   const tool = catalog.find((t) => t.slug === slug);
