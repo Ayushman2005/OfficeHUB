@@ -10,6 +10,7 @@ import { AuthPage } from '@/pages/AuthPage';
 import { GlobalLoadingIndicator, LoadingScreen } from '@/components/ui/LoadingScreen';
 import { GoogleCalendarPanel } from '@/components/google/GoogleCalendarPanel';
 import { GoogleDriveModal } from '@/components/google/GoogleDriveModal';
+import { normalizeApiBaseUrl } from '@/services/api';
 import { useLoadingStore } from '@/stores/useLoadingStore';
 import type { ToolDefinition } from '@/types';
 
@@ -155,5 +156,12 @@ describe('Audit regression tests', () => {
     expect(screen.getByText('Google Calendar')).toBeInTheDocument();
     expect(screen.getByText('Connect Google Calendar & Drive')).toBeInTheDocument();
     expect(screen.getByText('Import from Google Drive')).toBeInTheDocument();
+  });
+
+  it('normalizes VITE_API_BASE_URL trailing slashes and appends /api/v1 when omitted', () => {
+    expect(normalizeApiBaseUrl(undefined)).toBe('/api/v1');
+    expect(normalizeApiBaseUrl('https://officehub-iup0.onrender.com/')).toBe('https://officehub-iup0.onrender.com/api/v1');
+    expect(normalizeApiBaseUrl('https://officehub-iup0.onrender.com')).toBe('https://officehub-iup0.onrender.com/api/v1');
+    expect(normalizeApiBaseUrl('https://officehub-iup0.onrender.com/api/v1/')).toBe('https://officehub-iup0.onrender.com/api/v1');
   });
 });

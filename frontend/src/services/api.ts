@@ -1,8 +1,16 @@
 import axios, { type AxiosError, type InternalAxiosRequestConfig } from 'axios';
 import { useLoadingStore } from '@/stores/useLoadingStore';
 
-export const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL || '/api/v1';
+export function normalizeApiBaseUrl(raw?: string): string {
+  const trimmed = (raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '/api/v1';
+  if (/^https?:\/\//i.test(trimmed)) {
+    return /\/api\/v1$/i.test(trimmed) ? trimmed : `${trimmed}/api/v1`;
+  }
+  return trimmed;
+}
+
+export const API_BASE_URL = normalizeApiBaseUrl(import.meta.env.VITE_API_BASE_URL);
 
 function deriveWsBaseUrl(): string {
   if (import.meta.env.VITE_WS_BASE_URL) return import.meta.env.VITE_WS_BASE_URL;

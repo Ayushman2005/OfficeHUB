@@ -7,6 +7,7 @@ import { api, extractApiError } from '@/services/api';
 import { getEnvFirebaseConfig } from '@/services/firebase';
 import { useRuntimeCapabilities } from '@/hooks/useCatalog';
 import { useAuthStore } from '@/stores/useAuthStore';
+import type { FirebaseWebConfig } from '@/types';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Primitives';
 
@@ -94,10 +95,22 @@ export function AuthPage() {
 
   const handleGoogleLogin = async () => {
     try {
-      if (firebaseReady) {
+      let fbConfig = getEnvFirebaseConfig() || caps?.firebase_web_config || null;
+      let canUseFirebase = Boolean(fbConfig || caps?.firebase_auth_enabled);
+      if (!canUseFirebase) {
+        const fbRes = await api
+          .get<{ enabled: boolean; config: FirebaseWebConfig | null }>('/auth/firebase/config')
+          .catch(() => null);
+        if (fbRes?.data?.enabled && fbRes.data.config) {
+          fbConfig = fbRes.data.config;
+          canUseFirebase = true;
+        }
+      }
+
+      if (canUseFirebase) {
         const { isNewUser } = await loginWithFirebaseGoogle(
           mode === 'register' ? 'register' : 'login',
-          caps?.firebase_web_config,
+          fbConfig,
         );
         toast.success(isNewUser ? 'Account created with Google!' : 'Signed in with Google');
         navigate('/dashboard');
